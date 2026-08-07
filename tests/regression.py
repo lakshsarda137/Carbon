@@ -761,11 +761,13 @@ def case_inherited_formatting():
     if not blocks:
         return [("a block was emitted", False)]
     return [
+        # Alignment is deliberately NOT in this list: `_alignment` says
+        # nothing when the document states nothing, and defaulting it asserts
+        # a position that was never measured.
         ("colour is stated even when it is black",
          all("color:#000000" in b for b in blocks)),
         ("weight is stated", all("font-weight:normal" in b for b in blocks)),
         ("slant is stated", all("font-style:normal" in b for b in blocks)),
-        ("alignment is stated", all("text-align:" in b for b in blocks)),
         ("decoration is stated", all("text-decoration:none" in b for b in blocks)),
     ]
 

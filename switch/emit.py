@@ -326,8 +326,17 @@ def _state_defaults(style: dict[str, str], block) -> None:
     `text-decoration` is withheld from a block that contains an underline of its
     own, because the underline is drawn by a `<u>` inside it and no importer
     should be given the chance to read the two as a contradiction.
+
+    **Only properties of the characters belong here.** `text-align:left` was
+    added alongside them on 2026-08-07 and taken out the same day: `_alignment`
+    returns "" on purpose when the document states no alignment, and defaulting
+    it asserted a position that was never measured. Rendered geometry was
+    pixel-identical with and without it, so it bought nothing even where it was
+    true -- and the user reported a section rule moving in Google Docs on the
+    build that introduced it. Whatever Docs did with it, an unmeasured claim
+    about position is not ours to make (C14, and the résumé case's "no line is
+    placed by an indent").
     """
-    style.setdefault("text-align", "left")
     if not any(getattr(r, "underline", False) for r in getattr(block, "runs", [])):
         style.setdefault("text-decoration", "none")
 
