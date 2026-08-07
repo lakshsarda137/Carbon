@@ -17,17 +17,15 @@ import re
 import statistics
 from dataclasses import dataclass, field
 
-from .model import Line, Run
+from .model import SCRIPT_MAX_SIZE_RATIO, Line, Run
 
 # ---------------------------------------------------------------------------
 # Block types
 # ---------------------------------------------------------------------------
 
 
-# A sub- or superscript is always set smaller than the text it rides on -- Word
-# and every equation editor use about 0.65 of it. Anything above this is a
-# change of size, not a script.
-SCRIPT_MAX_SIZE_RATIO = 0.85
+# `SCRIPT_MAX_SIZE_RATIO` is in `model.py`: the producer's own superscript flag
+# is tested against it too, in `evidence._reject_false_scripts`.
 # How far past the text it rides on a script may begin, in ems of its own size.
 # Usually it is tucked *inside* it: a subscript on "x" starts a fraction of a
 # point before the "x" ends, which is why "set apart to the right" never
@@ -186,6 +184,14 @@ class Table:
     confidence: float = 0.0
     method: str = ""  # ruled | banded | adjudicated
     bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
+    # Per row, whether it is one cell spanning the grid. A row the document
+    # drew no divider through is a section header, not a header plus an empty
+    # cell -- and an empty cell is drawn, so the reader sees a box the page
+    # does not have and the column beside it steps out of line.
+    merged: list[bool] = field(default_factory=list)
+    # Each column's share of the grid's width, as a percentage, where the
+    # document drew the dividers that say so. Empty otherwise.
+    widths: list[float] = field(default_factory=list)
     # Drawn marks on the page, so a cell holding a bulleted list recovers its
     # bullets exactly as a paragraph outside the table would.
     marks: list = field(default_factory=list)
@@ -342,6 +348,10 @@ class Analysis:
 
 LEADING_FACTOR = 1.75  # gap beyond this ends a paragraph
 FULL_LINE_SLACK = 0.055  # fraction of column width a wrapped line may fall short
+# No word may be assumed wider than this share of the column. The next-word test
+# below is worked from a span's average character width, and one long run of
+# capitals would otherwise let a genuinely short line claim it was full.
+MAX_WORD_SHARE = 0.3
 HEADING_SIZE_RATIO = 1.12
 MIN_COL_GAP_FACTOR = 0.9  # column separator width, in ems
 MIN_TABLE_ROWS = 2
@@ -937,8 +947,31 @@ def _style_of(line: Line) -> tuple:
     return (round(line.size, 1), all(r.bold for r in real), _dominant_family(line))
 
 
+def _first_word_width(line: Line) -> float:
+    """Roughly how much room the line's first word needed.
+
+    Estimated from the run the word starts in: MuPDF gives a span's box, not a
+    character's, and `rawdict` costs 200ms on a dense page to answer a question
+    this coarse.
+
+    One character of slack, because the average advance is taken over the whole
+    run -- and a word is set in letters, while the run's average is pulled down
+    by the spaces, commas and full stops between them. Erring long merges two
+    paragraphs that should have parted; erring short leaves the split this
+    exists to close. The corpus is the arbiter, and one character is what
+    `tests/render.py` and the suite agree on.
+    """
+    for run in line.runs:
+        words = run.text.strip().split()
+        if not words or not run.text:
+            continue
+        advance = (run.bbox[2] - run.bbox[0]) / max(len(run.text), 1)
+        return advance * (len(words[0]) + 1)
+    return 0.0
+
+
 def build_paragraphs(
-    lines: list[Line], base: float, marks=None
+    lines: list[Line], base: float, marks=None, right: float | None = None
 ) -> list[Paragraph]:
     """Merge visual lines into paragraphs, removing page-width line breaks.
 
@@ -946,6 +979,15 @@ def build_paragraphs(
     author, so the following line continues it. A line that stops short ends the
     paragraph. That single test does most of the work; the rest guards against
     merging across a style change, a list item, or a vertical gap.
+
+    `right` is where the column these lines are set in actually ends, when the
+    caller knows. Read off the lines alone, the margin is wherever the longest
+    of them happens to reach -- so the longest one is flush with it by
+    construction and always reads as wrapped. Six press conferences listed one
+    per line in a table cell had the longest two fused into "Small Luxury Hotels
+    of the World Meliá Hotels International", one brand where the page has two.
+    A table column wraps every one of its cells at the same edge, so the column
+    knows what no single cell can.
     """
     if not lines:
         return []
@@ -953,8 +995,19 @@ def build_paragraphs(
     mark_scripts(lines)
 
     right_margin = max(l.bbox[2] for l in lines)
+    if right is not None:
+        right_margin = max(right_margin, right)
     left_margin = min(l.bbox[0] for l in lines)
     width = max(1.0, right_margin - left_margin)
+    # A block has a right margin only where its lines actually stack against
+    # one. Six press conferences listed one per line have a longest line, not a
+    # margin -- nothing there was broken by the page -- and measuring how much
+    # room the next word needed says nothing about a break the author made.
+    # Same test as `_one_off` and `_stop_grid`: a family of one is not evidence.
+    wrapped = (
+        sum(1 for l in lines if l.bbox[2] >= right_margin - width * FULL_LINE_SLACK)
+        > 1
+    )
 
     paragraphs: list[Paragraph] = []
     current: list[Line] = [lines[0]]
@@ -965,7 +1018,17 @@ def build_paragraphs(
         gap = line.bbox[1] - prev.bbox[3]
         leading = max(prev.size, line.size)
 
-        prev_full = prev.bbox[2] >= right_margin - width * FULL_LINE_SLACK
+        # A line was broken by the page when the next word could not have fitted
+        # after it -- which is the whole of what "reaches the right margin"
+        # means, and the only form of it that holds at every word length. Read
+        # as a fixed fraction of the column, a line ending 0.44pt inside the
+        # slack was called short and a two-line sentence of the ILTM programme
+        # arrived as two paragraphs with a blank line between them; the word it
+        # could not fit ("seated") is 24pt wide, twice the room that was left.
+        room = width * FULL_LINE_SLACK
+        if wrapped:
+            room = max(room, min(_first_word_width(line), width * MAX_WORD_SHARE))
+        prev_full = prev.bbox[2] >= right_margin - room
         marker = _starts_list(line)
 
         # Pieces sharing a baseline are one visual line, whatever separates them
@@ -1075,6 +1138,9 @@ class Candidate:
     columns: list[float]  # x boundaries between columns
     bbox: tuple[float, float, float, float]
     ruled: bool
+    # Per row, whether the grid's own dividers are absent from it -- a section
+    # header drawn across the whole width. Empty when nothing can be said.
+    merged: list[bool] = field(default_factory=list)
     reason: str = ""
     # Which ink drew the grid. A stroked lattice wants cell borders in the
     # output; a banded one already carries its rows as colour, and drawing
@@ -1125,6 +1191,11 @@ class Lattice:
     right: float
     columns: list[float]  # interior dividers, where the document drew them
     method: str  # ruled | banded
+    # Per row, whether any of those drawn dividers actually crosses it. Empty
+    # when the columns were not drawn at all -- corridors in a banded grid say
+    # nothing about which rows are merged, and reading them as if they did would
+    # merge every row of every banded table.
+    divided: list[bool] = field(default_factory=list)
 
     @property
     def top(self) -> float:
@@ -1298,12 +1369,35 @@ def _lattice_from(run, rules, base: float, left: float, right: float):
         if columns and x - columns[-1] < max(base * 0.5, 3.0):
             continue
         columns.append(x)
+    inner = [x for x in columns if left + 2 < x < right - 2]
+
+    # Which rows those dividers are absent from. `_divider_coverage` above
+    # forgives the gaps so the divider survives as one column; here the same
+    # gaps are read for what they are -- the document declining to divide that
+    # row, which is how a section header spanning the whole grid is drawn. The
+    # ILTM programme omits its divider through "MONDAY, 29 JUNE", and the row
+    # arrived as the heading plus an empty cell beside it, boxed.
+    kept = {round(x, 1) for x in inner}
+    segments = [
+        intervals
+        for x, intervals in clusters
+        if any(abs(x - k) < 0.2 for k in kept)
+    ]
+    edges = [r[0] for r in run]
+    divided: list[bool] = []
+    if inner:
+        for upper, lower in zip(edges, edges[1:]):
+            mid = (upper + lower) / 2.0
+            divided.append(
+                any(y0 <= mid <= y1 for iv in segments for y0, y1 in iv)
+            )
     return Lattice(
-        edges=[r[0] for r in run],
+        edges=edges,
         left=left,
         right=right,
-        columns=[x for x in columns if left + 2 < x < right - 2],
+        columns=inner,
         method="ruled",
+        divided=divided,
     )
 
 
@@ -1312,11 +1406,13 @@ def _lattice_candidate(
 ) -> Candidate | None:
     """Fit a drawn grid to the lines that fall inside it."""
     rows: list[list[Line]] = []
+    # Per row kept, whether the document drew no divider through it.
+    merged: list[bool] = []
     # Each line belongs to exactly one row, and to exactly one lattice. The
     # bands are tested with a tolerance, so a line resting on a boundary
     # satisfies both of its neighbours and would otherwise be emitted twice.
     claimed: set[int] = set()
-    for upper, lower in zip(lat.edges, lat.edges[1:]):
+    for band, (upper, lower) in enumerate(zip(lat.edges, lat.edges[1:])):
         occupants = []
         for l in lines:
             if id(l) in taken or id(l) in claimed:
@@ -1333,6 +1429,7 @@ def _lattice_candidate(
             # holding three bulleted lines arrived as three bullets followed by
             # three run-together sentences.
             rows.append([l for sub in cluster_rows(occupants) for l in sub])
+            merged.append(band < len(lat.divided) and not lat.divided[band])
     if len(rows) < MIN_TABLE_ROWS:
         return None
 
@@ -1354,6 +1451,9 @@ def _lattice_candidate(
     taken.update(claimed)
     return Candidate(
         rows=rows,
+        # Non-empty only where the lattice drew its own dividers, so a banded
+        # grid or one whose columns came from whitespace merges nothing.
+        merged=merged,
         columns=columns,
         bbox=(lat.left, lat.top, lat.right, lat.bottom),
         ruled=True,
@@ -1548,15 +1648,17 @@ def find_candidates(lines: list[Line], rules, base: float) -> list[Candidate]:
     return candidates
 
 
-def _trim_edge_columns(grid: list[list[list[Line]]]) -> list[list[list[Line]]]:
-    """Drop empty leading and trailing columns.
+def _trim_edge_columns(
+    grid: list[list[list[Line]]],
+) -> tuple[list[list[list[Line]]], tuple[int, int]]:
+    """Drop empty leading and trailing columns, and say which survived.
 
     The outermost rules of a lattice are its border, so the strips beyond them
     are empty by construction. Interior empty columns are left alone -- a blank
     column in a form is content, not an artefact.
     """
     if not grid:
-        return grid
+        return grid, (0, 0)
     width = max(len(row) for row in grid)
 
     def blank(index: int) -> bool:
@@ -1572,7 +1674,29 @@ def _trim_edge_columns(grid: list[list[list[Line]]]) -> list[list[list[Line]]]:
         first += 1
     while last > first and blank(last):
         last -= 1
-    return [row[first : last + 1] for row in grid]
+    return [row[first : last + 1] for row in grid], (first, last)
+
+
+def _column_shares(cand: Candidate, kept: tuple[int, int]) -> list[float]:
+    """Each surviving column's width, as a share of the columns that survive.
+
+    The document drew its dividers; where they sit is the column layout, and it
+    is the only statement about width anyone has. Left unsaid, a destination
+    sizes the columns from the text in them -- and a narrow column of times
+    beside a wide column of prose loses, so "18.00 - 19.00" arrives broken over
+    three lines. Shares rather than points, because the destination decides the
+    total width and the source decides only the proportions.
+    """
+    if not cand.columns:
+        return []
+    bounds = [cand.bbox[0], *cand.columns, cand.bbox[2]]
+    widths = [b - a for a, b in zip(bounds, bounds[1:])]
+    first, last = kept
+    widths = widths[first : last + 1]
+    total = sum(widths)
+    if total <= 0 or any(w <= 0 for w in widths):
+        return []
+    return [w / total * 100.0 for w in widths]
 
 
 def _assign_cells(cand: Candidate) -> list[list[list[Line]]]:
@@ -1724,13 +1848,16 @@ def analyse(
         if id(line) in table_by_first:
             flush()
             c = table_by_first[id(line)]
+            cells, kept = _trim_edge_columns(_assign_cells(c))
             blocks.append(
                 Table(
-                    cells=_trim_edge_columns(_assign_cells(c)),
+                    cells=cells,
+                    widths=_column_shares(c, kept),
                     header_rows=1 if len(c.rows) > 1 else 0,
                     confidence=0.95,
                     method=c.method,
                     bbox=c.bbox,
+                    merged=list(c.merged),
                     marks=list(marks or []),
                 )
             )
@@ -1761,8 +1888,10 @@ def promote(
     rather than appended.
     """
     claimed = {id(l) for r in cand.rows for l in r}
+    cells, kept = _trim_edge_columns(_assign_cells(cand))
     table = Table(
-        cells=_trim_edge_columns(_assign_cells(cand)),
+        cells=cells,
+        widths=_column_shares(cand, kept),
         header_rows=header_rows,
         confidence=confidence,
         method="adjudicated",

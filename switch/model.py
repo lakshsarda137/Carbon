@@ -156,6 +156,14 @@ def font_weight(clean: str, bold: bool) -> int:
 # ---------------------------------------------------------------------------
 
 
+# A sub- or superscript is always set smaller than the text it rides on -- Word
+# and every equation editor use about 0.65 of it. Anything above this is a change
+# of size, not a script. Lives here because both readings of a script use it:
+# `evidence._reject_false_scripts` applies it to the producer's own flag and
+# `structure.script_beside` to the geometry, and the two must not disagree.
+SCRIPT_MAX_SIZE_RATIO = 0.85
+
+
 @dataclass
 class Run:
     """One typographically uniform stretch of text at a known place on a page."""

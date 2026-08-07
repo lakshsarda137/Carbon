@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 import fitz  # PyMuPDF
 
 from .model import (
+    SCRIPT_MAX_SIZE_RATIO,
     Line,
     Run,
     analyse_font,
@@ -128,7 +129,44 @@ def extract_runs(doc: "fitz.Document", pageno: int) -> list[Run]:
             if produced:
                 line_no += 1
     _relative_emphasis(runs)
+    _reject_false_scripts(runs)
     return runs
+
+
+def _reject_false_scripts(runs: list[Run]) -> None:
+    """Drop the producer's superscript flag from runs that are not set smaller.
+
+    MuPDF decides the flag by comparing a span's origin against the baseline of
+    the line it put the span in -- so whichever glyph it met first defines where
+    the baseline is, and every span sitting elsewhere on that line is reported
+    raised. Real documents are full of a glyph sitting elsewhere: an empty
+    paragraph between two paragraphs is a space, set at the paragraph mark's own
+    size, on its own baseline, and MuPDF groups it with the line beside it. On
+    the ILTM programme three whole body lines were flagged that way -- 9.1pt
+    lines, the full width of their column -- and each arrived in Google Docs
+    lifted half a line above its neighbours, one of them with the empty line's
+    5pt space wedged in front of it.
+
+    A script is set smaller than the text it rides on. A run set at its own
+    line's dominant size *is* that text and has nothing to ride on, whatever the
+    file says about its baseline. Same test `structure.script_beside` applies to
+    a script written as its own line, so the two readings cannot disagree.
+    """
+    dominant: dict[tuple[int, int], float] = {}
+    tally: dict[tuple[int, int], dict[float, int]] = {}
+    for r in runs:
+        if r.text.strip():
+            sizes = tally.setdefault((r.page, r.line_no), {})
+            key = round(r.size, 1)
+            sizes[key] = sizes.get(key, 0) + len(r.text)
+    for key, sizes in tally.items():
+        dominant[key] = max(sizes.items(), key=lambda kv: kv[1])[0]
+    for r in runs:
+        if not r.superscript:
+            continue
+        body = dominant.get((r.page, r.line_no))
+        if body is not None and r.size > body * SCRIPT_MAX_SIZE_RATIO:
+            r.superscript = False
 
 
 def _relative_emphasis(runs: list[Run]) -> None:

@@ -382,6 +382,10 @@ def _cell_html(
     shading: "Shading | None" = None,
     row_box=None,
     marks=None,
+    column_right: float | None = None,
+    colspan: int = 1,
+    width: float | None = None,
+    nowrap: bool = False,
 ) -> tuple[str, str, str, str]:
     """One cell. Returns (html, plain text, characters dropped, markers added).
 
@@ -411,20 +415,28 @@ def _cell_html(
     )
     if background is not None:
         style["background-color"] = f"#{background:06x}"
+    if nowrap:
+        style["white-space"] = "nowrap"
+    span = f' colspan="{colspan}"' if colspan > 1 else ""
+    # Both spellings. Some importers read only the legacy attribute and some
+    # only the style -- same doctrine as `border="0"` beside `border:hidden`.
+    if width is not None:
+        style["width"] = f"{width:.1f}%"
+        span += f' width="{width:.0f}%"'
     if not cell:
-        return f"<td{_style_attr(style)}></td>", "", "", ""
+        return f"<td{span}{_style_attr(style)}></td>", "", "", ""
 
     style.update(_dominant([r for l in cell for r in l.runs], scale))
     paragraphs = [
         p
-        for p in build_paragraphs(cell, body_size(cell), marks)
+        for p in build_paragraphs(cell, body_size(cell), marks, column_right)
         if p.text.strip()
     ]
     parts, texts, dropped, added, _ = _flow(
         paragraphs, scale, shading, min(l.bbox[0] for l in cell), None
     )
     return (
-        f"<td{_style_attr(style)}>" + "".join(parts) + "</td>",
+        f"<td{span}{_style_attr(style)}>" + "".join(parts) + "</td>",
         " ".join(t for t in texts if t),
         dropped,
         added,
@@ -453,6 +465,46 @@ def _divider_html() -> str:
     )
 
 
+def _wraps(cell: list[Line], right: float | None) -> bool:
+    """Whether the document itself broke a line inside this cell."""
+    from .structure import body_size, build_paragraphs
+
+    return any(
+        len(p.lines) > 1
+        for p in build_paragraphs(cell, body_size(cell), None, right)
+    )
+
+
+def _unwrapped_columns(t: Table, column_right: list[float]) -> list[bool]:
+    """Which columns the document never wrapped, and so must not wrap here.
+
+    The destination is narrower than the page, and the type does not shrink with
+    it -- so a column that fitted its entries on one line in the document may
+    not fit them in the paste. In the ILTM programme the times column arrived
+    with every "10.00 - 10.20" broken over two lines while the brand beside it
+    stayed on one, and six times no longer stood beside six press conferences.
+
+    The document's own priority settles it, and this is the same argument
+    `_aligned_rows_html` makes for a right-hand stop: it put the entry on one
+    line and let the running text beside it wrap. So a column gives way only if
+    there is running text beside it to give way *to* -- some other column of the
+    same table that the document did wrap. Without that, nothing is claimed and
+    nothing is nowrapped, which is why this needs no threshold on how narrow a
+    column has to be before it counts as the minor one.
+    """
+    if t.n_cols < 2:
+        return []
+    unwrapped = [
+        not any(
+            _wraps(row[col], column_right[col] if col < len(column_right) else None)
+            for row in t.cells
+            if col < len(row) and row[col]
+        )
+        for col in range(t.n_cols)
+    ]
+    return unwrapped if not all(unwrapped) else [False] * t.n_cols
+
+
 def _table_html(
     t: Table,
     scale: float = 1.0,
@@ -468,15 +520,43 @@ def _table_html(
     # Borders are drawn only where the document drew them. A banded table carries
     # its rows as colour; ruling it as well would add a grid it does not have.
     ruled = t.method != "banded"
+    # Where each column ends, over the whole table. A cell's own lines cannot
+    # say: the longest of them defines the edge and so is flush with it by
+    # construction, which reads as a line the page broke. The column wraps every
+    # cell in it at one edge, and that is the edge a line was measured against.
+    column_right = [
+        max((l.bbox[2] for row in t.cells if col < len(row) for l in row[col]),
+            default=0.0)
+        for col in range(t.n_cols)
+    ]
+    nowrap = _unwrapped_columns(t, column_right)
     rows, lines = [], []
     dropped = added = ""
-    for row in t.cells:
+    for i, row in enumerate(t.cells):
         box = _box([l for cell in row for l in cell])
+        # A row the document drew no divider through, holding text in one column
+        # only, is one cell across the grid. Emitted as a cell plus empty
+        # neighbours it arrives boxed -- a border the page never drew -- and the
+        # destination sizes the columns around content that is not there.
+        occupied = [c for c in row if c]
+        if i < len(t.merged) and t.merged[i] and len(occupied) == 1 and len(row) > 1:
+            html, text, drop, add = _cell_html(
+                occupied[0], ruled, scale, shading, box, t.marks, None, len(row)
+            )
+            rows.append("<tr>" + html + "</tr>")
+            lines.append(text.strip())
+            dropped += drop
+            added += add
+            continue
         cells = []
         texts = []
-        for cell in row:
+        for col, cell in enumerate(row):
             html, text, drop, add = _cell_html(
-                cell, ruled, scale, shading, box, t.marks
+                cell, ruled, scale, shading, box, t.marks,
+                column_right[col] if col < len(column_right) else None,
+                1,
+                t.widths[col] if col < len(t.widths) else None,
+                col < len(nowrap) and nowrap[col],
             )
             cells.append(html)
             texts.append(text.strip())
@@ -750,11 +830,21 @@ def _aligned_rows_html(
                 f'<td{colspan} width="{width:.0f}%"{_style_attr(style)}>{inner}</td>'
             )
         html_rows.append(f"<tr>{''.join(cells)}</tr>")
-    # The legacy attribute as well as the style. Importers that predate CSS
+    # The legacy attributes as well as the style. Importers that predate CSS
     # border-collapse -- which includes more than one destination that matters
-    # -- read only this, and a table is drawn bordered unless it says otherwise.
+    # -- read only these, and a table is drawn bordered unless it says otherwise.
+    #
+    # `cellpadding` for the same reason and against a measured symptom: every
+    # cell here says `padding:0`, and in Google Docs the résumé's dates still
+    # stop about 20pt short of the margin its own body text reaches, while the
+    # left column starts flush. 20pt is four of the 0.069in Docs pads a table
+    # cell with by default -- so it is substituting its own padding for the one
+    # we state, which is the same thing it does to every other box property on a
+    # container. This is the legacy lever for it. **Unverified in Docs**: it
+    # cannot be driven from here, and WebKit already honoured `padding:0`, so
+    # rendering shows nothing either way.
     return (
-        f'<table border="0"{_style_attr(table_style)}>'
+        f'<table border="0" cellpadding="0" cellspacing="0"{_style_attr(table_style)}>'
         + "".join(html_rows)
         + "</table>"
     )

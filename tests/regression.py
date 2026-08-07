@@ -213,6 +213,18 @@ def case_resume():
             "consecutive tab-stop pairs share one table",
             html.count("<tr") > html.count("<table"),
         ),
+        # Reported 2026-08-07: in Google Docs the dates stop about 20pt short of
+        # the margin the bullets beside them reach, while the left column starts
+        # flush. Every cell here already says `padding:0`; 20pt is four of the
+        # 0.069in Docs pads a cell with by default, so it is substituting its own
+        # for ours. This is the legacy lever, written for the same reason as
+        # `border="0"`. **Unverified in Docs** -- WebKit honours `padding:0`
+        # already, so rendering shows nothing either way.
+        (
+            "a borderless stop-row table asks for no cell padding, both ways",
+            all('cellpadding="0"' in t for t in re.findall(r"<table[^>]*>", html))
+            and "padding:0" in html,
+        ),
         ("keeps tab-stop pairs on one line", any("\t" in l for l in lines)),
         ("does not strand a bullet", not any(l.strip() == "•" for l in lines)),
         ("states weight explicitly", "font-weight:normal" in html),
@@ -1605,6 +1617,140 @@ def case_measured_typography():
     ]
 
 
+PROGRAMME = DOWNLOADS / "ILTM Asia Pacific 2026 VIP MEDIA PROGRAMME Final  (1).pdf"
+
+
+def case_line_breaks():
+    """Where a line ends, and whether the producer's word for it is worth having.
+
+    Reported 2026-08-07 against the ILTM programme, three symptoms of two
+    mistakes about the same thing -- where a line of the page stops.
+
+    * "tranquil Japanese garden" arrived raised half a line above the sentence
+      it finishes, and so did two other whole body lines. MuPDF had flagged
+      them superscript: it decides the flag by comparing a span's origin
+      against the baseline of the line it put the span in, and each of these
+      lines has an empty paragraph's 5pt space grouped into it, sitting on its
+      own baseline. Whichever glyph MuPDF meets first defines the baseline, so
+      the body text is the thing reported as displaced.
+    * "...followed by welcome drinks and a" and "seated dinner from 20:00..."
+      arrived as two paragraphs with a blank line between them. The first ends
+      0.44pt short of a slack worth 5.5% of the column, so it was read as a
+      line its author ended -- while the word it could not fit, "seated", is
+      24pt wide against the 22.8pt it had left.
+    * "Small Luxury Hotels of the World" and "Meliá Hotels International" are
+      two press conferences at two times and arrived as one line. Measured
+      against the longest line *in its own cell*, the longest line is flush
+      with the margin by construction and always reads as wrapped. A table
+      column wraps every cell in it at one edge; a cell cannot know where.
+    """
+    if not PROGRAMME.exists():
+        return [("ILTM programme present", False)]
+    r = process(capture_page(PROGRAMME, 0))
+    html, text = r.rendered.html, r.rendered.text
+
+    def between(first: str, second: str) -> str:
+        """The markup separating two pieces of text, or a sentinel if unpaired."""
+        at = html.find(first)
+        to = html.find(second, at) if at >= 0 else -1
+        return html[at:to] if at >= 0 and to >= 0 else "\0"
+
+    def one_block(first: str, second: str) -> bool:
+        """Whether two consecutive lines arrive inside a single paragraph."""
+        gap = between(first, second)
+        return gap != "\0" and "<p" not in gap
+
+    return [
+        ("integrity holds", r.integrity_ok),
+        # The producer's flag is believed only of a run set smaller than its own
+        # line's dominant size. All three of these are 9.1pt on a 9.1pt line.
+        ("no body line is raised off its own baseline",
+         "vertical-align:super" not in html),
+        # Both halves, because the merge was never broken here and would pass on
+        # its own: the reported symptom was the raising, in a paragraph the code
+        # had already joined correctly.
+        ("the sentence it finishes stays with it, and level with it",
+         one_block("restaurant set within a", "tranquil Japanese garden")
+         and "vertical-align" not in between(
+             "restaurant set within a", "tranquil Japanese garden")),
+        ("a line broken because the next word did not fit is not a paragraph",
+         one_block("welcome drinks and a", "seated dinner from 20:00")),
+        # The other direction. Six entries, six times; fusing two of them makes
+        # one brand out of two and leaves a time with nothing beside it. Asserted
+        # on the markup, not the plain form -- a cell joins its paragraphs with a
+        # space there, so the two readings look identical in plain text.
+        ("entries listed one per line are not fused",
+         not one_block("Small Luxury Hotels of the World",
+                       "Meliá Hotels International")),
+        ("every press conference still arrives",
+         text.count("Meliá Hotels International") == 1
+         and "Abercrombie & Kent / Crystal Cruises" in text),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+def case_full_width_row():
+    """A row the grid draws no divider through is one cell, and columns have widths.
+
+    Reported 2026-08-07 on the same page. "MONDAY, 29 JUNE" arrived inside a box
+    the programme does not draw: the grid's own divider stops above that row and
+    resumes below it -- which is how a section header spanning the whole width is
+    drawn -- and it was emitted as the heading plus an empty cell beside it, both
+    ruled. `_divider_coverage` already forgives those gaps so the divider still
+    counts as one column; nothing read them for what they say about the row.
+
+    Removing the empty cell then cost the times column its width, because the
+    heading was the only thing holding it open and a destination sizes a column
+    from the text in it. The page states the width -- it drew the divider at
+    110.9 of 33.2..529.0 -- so it is measured rather than left to the paste, and
+    with it "18.00 - 19.00" stays on the one line the document set it on.
+    """
+    if not PROGRAMME.exists():
+        return [("ILTM programme present", False)]
+    r = process(capture_page(PROGRAMME, 0))
+    html = r.rendered.html
+    def row_of(needle: str) -> str:
+        at = html.find(needle)
+        if at < 0:
+            return ""
+        return html[html.rfind("<tr>", 0, at):html.find("</tr>", at)]
+
+    days = ["MONDAY, 29 JUNE", "TUESDAY, 30 JUNE", "WEDNESDAY, 1 JULY"]
+    heading = html.find(days[0])
+    row = row_of(days[0])
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the day heading is one cell across the grid",
+         heading > 0 and 'colspan="2"' in row),
+        # All three of them: MONDAY, TUESDAY and WEDNESDAY are drawn alike, and
+        # one spanning row would pass a test that only asked whether any did.
+        ("every day heading, not just the first",
+         html.count('colspan="2"') == 3),
+        # The visible symptom, stated the way the reader met it: a bordered box
+        # beside the heading, holding nothing.
+        ("no empty cell is drawn beside one",
+         all(row_of(d).count("<td") == 1 for d in days)),
+        # The narrow column is the one that loses when a destination sizes from
+        # content, and it is the one the reader pairs every row by.
+        ("the drawn column widths travel",
+         len(re.findall(r'<td width="(\d+)%"', html)) >= 20),
+        ("the times column is given the share the page drew",
+         any(12 <= int(w) <= 20 for w in re.findall(r'<td width="(\d+)%"', html))),
+        # Even at the right share, the destination is narrower than the page and
+        # the type does not shrink with it, so "10.00 - 10.20" broke over two
+        # lines while the brand beside it stayed on one -- six times no longer
+        # standing beside six press conferences.
+        ("a column the document never wrapped does not wrap here",
+         all("white-space:nowrap" in row_of(t)
+             for t in ("10.00 – 10.20", "18.00 – 19.00"))),
+        # Only because there is running text beside it to give way instead. The
+        # prose column wraps in the document and must keep wrapping.
+        ("the prose beside it still wraps",
+         "white-space:nowrap" not in
+         row_of("Explora Journeys").split("</td>")[1]),
+    ]
+
+
 REMITTANCE = DOWNLOADS / "62339480208136532863.pdf"
 
 
@@ -1946,6 +2092,8 @@ def case_divider_through_a_space():
 
 CASES = [
     ("divider through a space", case_divider_through_a_space),
+    ("line breaks", case_line_breaks),
+    ("full width row", case_full_width_row),
     ("drag geometry", case_drag_geometry),
     ("unreported neighbours", case_unreported_neighbours),
     ("stop rows do not wrap", case_stop_rows_do_not_wrap),
