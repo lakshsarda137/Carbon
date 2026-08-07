@@ -163,7 +163,7 @@ whitespace, which is all that differs. The suite asserts the two profiles'
 character multisets are equal.
 
 Verified on 2026-08-07 across 236 pages of 160 assorted PDFs — zero integrity
-failures, zero errors, mean 56 ms per page and 375 ms at worst, and no page
+failures, zero errors, mean 58 ms per page and 437 ms at worst, and no page
 gaining a table it does not have.
 
 ## Test suite
@@ -187,7 +187,7 @@ A whole-page capture is the easy case and hides a whole class of failure: it
 always contains every bullet, so it never notices that the one at the boundary
 of a real selection is missing.
 
-As of 2026-08-07 that is **284 checks across 31 cases**.
+As of 2026-08-07 that is **290 checks across 32 cases**.
 
 `render.py` is the newer half, and it exists because the rest of the suite reads
 markup while a user reads a rendering. Those are not the same thing: a style
@@ -362,6 +362,21 @@ pages need none.
   several such structures has only its widest corridor honoured; the rest keep
   baseline order. A remittance stub reads correctly as a selection and still
   interleaves when the whole page is captured.
+- **Two columns whose rows happen to line up are read as one block**, and their
+  entries interleave. This is the largest open defect: unlike everything else
+  here it makes the paste *say something the document does not*. A syllabus
+  setting INSTRUCTOR / EMAIL / OFFICE down the left and TAs / OFFICE HOURS down
+  the right has both columns' rows at the same heights, which is exactly what a
+  résumé's "Rice University …… Houston, TX" looks like — and there the two
+  halves really do belong together, so splitting them would be the bug. The
+  right column's *wrapped* lines then join whichever label is nearest on the
+  left. Nothing measured so far tells the two arrangements apart; `CLAUDE.md`
+  records the attempts and why each failed.
+- **A numbered section heading is a heading, not a list item**, when its number
+  and its words are both set above the page's body size — otherwise "1. Overview"
+  would be pasted as a numbered list and take the destination's own indent
+  instead of the one the document draws. A numbered list set at body size is
+  still a list, and still keeps its own numbers.
 - The hotkeys are swallowed, so ⌥⇧C and ⌥⇧S do nothing else while the daemon runs.
 - Your existing clipboard is saved and restored if a capture yields nothing.
 

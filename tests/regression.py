@@ -630,6 +630,66 @@ def case_ordered_list():
     ]
 
 
+def case_numbered_heading():
+    """A numbered section heading is not a numbered list.
+
+    Reported on `STAT 310 Syllabus Spring 2026.pdf`: "1. COURSE DESCRIPTION"
+    arrived a quarter-inch right of the paragraph under it, while the document
+    sets both at exactly 72.00pt. Every other block carries the indent the page
+    states; a list carries the destination's instead, and the list branch of
+    `_classify` returned before the heading test could ever run.
+
+    The geometry is stated here rather than shipped in a binary, because that is
+    the whole point of the case: the number and its words are set at 14pt over
+    an 11pt page, and the list below is set at 11pt, so only the type tells them
+    apart. The number is inserted as its own piece at its own x, which is how a
+    real document sets a hanging section number -- and what makes the two halves
+    of the line separately measurable.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page()
+    # A numbered heading: number and words both above body size, flush with the
+    # body text below it -- the syllabus's own arrangement.
+    page.insert_text((72, 100), "1.", fontname="helv", fontsize=14)
+    page.insert_text((99, 100), "Course Description", fontname="helv", fontsize=14)
+    for offset, line in enumerate(
+        ["This is a calculus-based introduction to probability and",
+         "statistics. Broadly, the topics covered will include the",
+         "following, and more detail is given in the schedule below."]
+    ):
+        page.insert_text((72, 126 + offset * 15), line, fontname="helv", fontsize=11)
+    # A real numbered list on the same page, set at body size, with its number
+    # as its own piece too -- so only the size can tell it from the heading.
+    for offset, (num, rest) in enumerate(
+        [("3.", "Notice must be given in writing."),
+         ("4.", "Either party may terminate the agreement."),
+         ("5.", "Refunds are not payable after the first week.")]
+    ):
+        y = 200 + offset * 16
+        page.insert_text((72, y), num, fontname="helv", fontsize=11)
+        page.insert_text((90, y), rest, fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "numbered_heading.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0))
+    html, text = r.rendered.html, r.rendered.text
+    items = re.findall(r"<li[^>]*>(.*?)</li>", html, re.S)
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the numbered heading is not a list item",
+         not any("Course Description" in i for i in items)),
+        ("its number is not redrawn by a list", "1. Course Description" in text),
+        ("the list beside it is still a list", "<ol" in html and len(items) == 3),
+        ("that list still resumes at the document's number", 'start="3"' in html),
+        # The heading and the paragraph under it are both at the page's left
+        # margin, so nothing in the emitted page is placed by an indent. Same
+        # assertion the resume case makes, and the one the user was looking at.
+        ("no line is placed by an indent", "margin-left" not in html),
+    ]
+
+
 def _list_depth(html: str) -> tuple[int, int]:
     """(lists opened inside another list, deepest nesting) in some markup."""
     depth = deepest = nested = 0
@@ -2248,6 +2308,7 @@ CASES = [
     ("banded table", case_banded_table),
     ("cells hold documents", case_table_cells),
     ("ordered list", case_ordered_list),
+    ("numbered heading", case_numbered_heading),
     ("nested lists", case_nested_lists),
     ("inherited formatting", case_inherited_formatting),
     ("partial boundaries", case_partial_boundaries),

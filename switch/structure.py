@@ -1115,13 +1115,60 @@ def build_paragraphs(
     return paragraphs
 
 
+# Longer than this and a line is prose, whatever it is set in.
+HEADING_MAX_CHARS = 120
+
+
+def _numbered_heading(p: Paragraph, marker: str, base: float) -> bool:
+    """Whether a numbered line is a section heading rather than a list item.
+
+    A section number is indistinguishable from a list marker by its text: "1."
+    followed by a gap is both. So the list branch of `_classify` won
+    unconditionally and a numbered heading could never be classified as
+    anything else -- the heading test three lines below was unreachable for it.
+
+    Pasted as a list it also stops carrying the document's own indent, because a
+    list is given the destination's. The STAT 310 syllabus sets its section
+    numbers at exactly the left edge of its body text -- both at 72.00pt -- and
+    "1. COURSE DESCRIPTION" arrived about a quarter-inch right of the paragraph
+    beneath it.
+
+    The evidence is the type, and **both halves of the line have to carry it**:
+    the number *and* the words beside it set larger than the page's own body
+    size. Measured over 3,497 corpus pages, the weaker forms are wrong:
+
+      "the number is larger"      -- 84 pages, and nearly all of them ordinary
+                                     bullets, which are routinely drawn a size
+                                     or two up from the text they introduce.
+      "a list of one is not one"  -- 151 pages, every one a real exam question
+                                     part that happens to sit alone on its page.
+
+    Requiring the words too is what drops a maths item like "(b) Find the
+    greatest value of N such that SUM", whose oversized glyph is an operator
+    beside a body-sized "(b)". What is left is 53 lines on 29 pages, every one
+    of them a numbered section heading.
+
+    Bullets are excluded outright. A bullet enumerates nothing, so nothing is
+    recoverable by promoting one, and no heading carries one.
+    """
+    if marker_kind(marker) == "bullet":
+        return False
+    if len(p.text.strip()) > HEADING_MAX_CHARS:
+        return False
+    runs = [r for l in p.lines for r in l.runs if r.text.strip()]
+    if len(runs) < 2:
+        return False
+    threshold = base * HEADING_SIZE_RATIO
+    return runs[0].size >= threshold and max(r.size for r in runs[1:]) >= threshold
+
+
 def _classify(p: Paragraph, base: float, marks=None) -> None:
     """Label a paragraph as heading, list item or body."""
     # Tested against the paragraph's joined text, not its first line: a bullet
     # set in its own column arrives as a line containing only the bullet, and
     # only once joined with the text beside it does it read as a list item.
     match = _MARKER.match(p.text)
-    if match:
+    if match and not _numbered_heading(p, match.group(1), base):
         p.kind = "listitem"
         p.marker = match.group(1)
         return
@@ -1133,7 +1180,7 @@ def _classify(p: Paragraph, base: float, marks=None) -> None:
 
     size = p.lines[0].size
     bold = all(l.all_bold for l in p.lines)
-    short = len(p.text.strip()) <= 120
+    short = len(p.text.strip()) <= HEADING_MAX_CHARS
 
     # Only larger type makes a heading. Bold alone does not: emphasis is already
     # carried faithfully at run level, so promoting every short bold line to a
