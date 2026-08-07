@@ -64,17 +64,59 @@ def _page_list_depths(doc, pageno, lines, marks) -> dict[int, int]:
 
     if not lines:
         return {}
+    # Computed even when the selection *is* the whole page. It looks redundant
+    # there and is not: the seed comes from the page before, so a page that
+    # opens mid-outline needs this exactly as much as a partial drag does. An
+    # early return here left `e.` -- the first line of the constitution's page 6
+    # -- flush left on a whole-page capture while its siblings on page 5 were
+    # indented.
     page_lines = group_lines(extract_runs(doc, pageno))  # memoised per document
-    if len(page_lines) <= len(lines):
-        return {}  # the selection is the page: nothing outside it to learn from
-
     blocks = build_paragraphs(page_lines, body_size(page_lines), marks)
-    assign_list_depth(blocks)
+    assign_list_depth(blocks, seed=_closing_stack(doc, pageno - 1))
     return {
         round(b.lines[0].bbox[1] * 10): b.level
         for b in blocks
         if getattr(b, "kind", "") == "listitem" and b.lines
     }
+
+
+# How many pages back an outline may be chased. A list running over more than
+# three pages without ever returning to its outermost level is not something the
+# hotkey should pay for; the cost of one page is a text parse.
+LIST_LOOKBACK_PAGES = 3
+
+
+def _closing_stack(doc, pageno: int, remaining: int = LIST_LOOKBACK_PAGES) -> list[float]:
+    """The list items still open where a page ends -- the next page's ancestors.
+
+    A list does not stop at a page break. The constitution's `e.` is the first
+    line of page 6 and the `7.` level that owns it is the last thing on page 5,
+    so measured inside its own page it is the shallowest list item there and
+    came out flush left, while the `c.` and `d.` it belongs beside stayed
+    indented on the page before.
+
+    Only walked when the page actually opens deeper than its own shallowest list
+    item, which is the signal that a parent is missing; a page whose outline
+    starts at its own top level answers from itself and costs nothing.
+    """
+    from .evidence import extract_runs, group_lines
+    from .structure import LIST_INDENT_TOLERANCE, assign_list_depth, build_paragraphs
+
+    if pageno < 0 or remaining <= 0 or pageno >= doc.page_count:
+        return []
+    lines = group_lines(extract_runs(doc, pageno))  # memoised per document
+    if not lines:
+        return []
+    blocks = build_paragraphs(lines, body_size(lines), None)
+    items = [b for b in blocks if getattr(b, "kind", "") == "listitem" and b.lines]
+    if not items:
+        return []
+
+    seed: list[float] = []
+    floor = min(b.lines[0].bbox[0] for b in items)
+    if items[0].lines[0].bbox[0] > floor + LIST_INDENT_TOLERANCE:
+        seed = _closing_stack(doc, pageno - 1, remaining - 1)
+    return assign_list_depth(blocks, seed=seed)
 
 
 def _box_covered(box, lines) -> bool:

@@ -695,6 +695,78 @@ def case_nested_lists():
          part_html.count("list-style:none") == part_deepest - 1),
         ("the scaffolding adds no characters",
          "5." not in process(part).rendered.text if part else True),
+    ] + _nested_across_a_page_break()
+
+
+def _nested_across_a_page_break():
+    """A list does not stop at a page break.
+
+    Reported 2026-08-07: the constitution's `e.` is the first line of page 6 and
+    the level that owns it is the last thing on page 5, so measured inside its
+    own page it was the shallowest list item there and pasted flush left, while
+    the `c.` and `d.` it belongs beside stayed indented on the page before.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    first = doc.new_page()
+    for offset, (x, line) in enumerate(
+        [(90, "6. Duties of the Freshman Representative"),
+         (126, "c. Serve under the Events Chairs;"),
+         (126, "d. Design and implement a bonding event; and")]
+    ):
+        first.insert_text((x, 100 + offset * 18), line, fontname="helv", fontsize=11)
+    second = doc.new_page()
+    second.insert_text((126, 100), "e. Hold an event engaging students in COMP 182.",
+                       fontname="helv", fontsize=11)
+    second.insert_text((90, 130), "7. Duties of the Publicist",
+                       fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "across.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 1))
+    nested, deepest = _list_depth(r.rendered.html)
+    # `e.` is the 5th item of a list that began on the page before, so it is
+    # both indented and numbered from where that list had got to.
+    return [
+        ("a list item continues its level across a page break", deepest >= 2),
+        ("and resumes at its own letter", 'start="5"' in r.rendered.html),
+        ("the page break invents no characters", r.integrity_ok),
+    ]
+
+
+def case_inherited_formatting():
+    """Nothing may be left for the destination to supply from the cursor.
+
+    A pasted fragment inherits every property the markup is silent about. Weight
+    and slant were stated for that reason already; colour was not, because it was
+    emitted only when non-zero -- so black body text, the commonest case in every
+    document, said nothing at all and arrived in whatever colour the caret was
+    carrying. Reported 2026-08-07 against Google Docs, which keeps formatting
+    active at the insertion point.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Ordinary black body text set in roman.",
+                     fontname="helv", fontsize=11)
+    page.insert_text((72, 120), "A second line, also unremarkable.",
+                     fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "plain.pdf"
+    doc.save(str(path))
+
+    html = process(capture_page(path, 0)).rendered.html
+    blocks = [b for b in re.findall(r"<(?:p|li)\b[^>]*>", html) if "list-style:none" not in b]
+    if not blocks:
+        return [("a block was emitted", False)]
+    return [
+        ("colour is stated even when it is black",
+         all("color:#000000" in b for b in blocks)),
+        ("weight is stated", all("font-weight:normal" in b for b in blocks)),
+        ("slant is stated", all("font-style:normal" in b for b in blocks)),
+        ("alignment is stated", all("text-align:" in b for b in blocks)),
+        ("decoration is stated", all("text-decoration:none" in b for b in blocks)),
     ]
 
 
@@ -1885,6 +1957,7 @@ CASES = [
     ("cells hold documents", case_table_cells),
     ("ordered list", case_ordered_list),
     ("nested lists", case_nested_lists),
+    ("inherited formatting", case_inherited_formatting),
     ("partial boundaries", case_partial_boundaries),
     ("symbol fonts", case_symbol_font),
     ("equation scripts", case_equation),

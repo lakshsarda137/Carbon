@@ -780,7 +780,11 @@ def depth_key(line) -> int:
     return round(line.bbox[1] * 10)
 
 
-def assign_list_depth(blocks, page_depths: dict[int, int] | None = None) -> list[float]:
+def assign_list_depth(
+    blocks,
+    page_depths: dict[int, int] | None = None,
+    seed: list[float] | tuple[float, ...] = (),
+) -> list[float]:
     """Give every list item its nesting depth, from where its marker starts.
 
     An item is one level deeper than the **nearest item above it with a smaller
@@ -808,9 +812,16 @@ def assign_list_depth(blocks, page_depths: dict[int, int] | None = None) -> list
     deep its child is. Nothing from outside the selection is emitted -- the
     ancestors are read for their positions and discarded.
 
-    Returns the ancestor stack as it stands after the last item.
+    `seed` is the ancestor stack left open at the end of the *previous page*. A
+    list does not stop at a page break: the constitution's `e.` is the first line
+    of page 6 and its `7.`-level parent is the last thing on page 5, so measured
+    within its own page it is the shallowest item there and lands at depth 0 --
+    it pasted flush left while its own siblings `c.` and `d.` sat indented.
+
+    Returns the ancestor stack as it stands after the last item, which is what
+    the next page needs as its seed.
     """
-    stack: list[float] = []
+    stack: list[float] = [x for x in seed]
     previous = None
     for block in blocks:
         if getattr(block, "kind", "") != "listitem" or not block.lines:

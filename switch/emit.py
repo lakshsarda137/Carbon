@@ -98,15 +98,19 @@ def _run_style(run: Run, scale: float = 1.0) -> dict[str, str]:
     # fragment inherits whatever the insertion point happens to be carrying, so
     # saying nothing about weight means text the document sets in roman arrives
     # bold whenever the cursor sat in a bold run.
-    style = {
+    #
+    # Black is a colour like any other and has to be said outright too. It was
+    # emitted only when non-zero, so the commonest case in every document --
+    # black body text -- said nothing at all about colour and arrived in
+    # whatever colour the cursor was carrying. Same failure as the weight one
+    # above, one property along.
+    return {
         "font-family": _family_css(run),
         "font-size": f"{run.size * scale:.1f}pt",
         "font-weight": "bold" if run.bold else "normal",
         "font-style": "italic" if run.italic else "normal",
+        "color": f"#{run.color or 0:06x}",
     }
-    if run.color:
-        style["color"] = f"#{run.color:06x}"
-    return style
 
 
 def _style_attr(style: dict[str, str]) -> str:
@@ -308,6 +312,26 @@ def _leading(p: Paragraph) -> float | None:
     return ratio
 
 
+def _state_defaults(style: dict[str, str], block) -> None:
+    """Say the things a destination would otherwise take from the cursor.
+
+    A pasted fragment inherits every property the markup is silent about, from
+    whatever the insertion point happens to be carrying -- so a document set in
+    roman, black and ranged left arrives bold, red and centred if that is what
+    the caret was sitting in. Weight and slant were already stated for exactly
+    this reason (see `_run_style`); this is the rest of the same list, and it is
+    stated on the block, which is where the destination applies what it
+    inherited.
+
+    `text-decoration` is withheld from a block that contains an underline of its
+    own, because the underline is drawn by a `<u>` inside it and no importer
+    should be given the chance to read the two as a contradiction.
+    """
+    style.setdefault("text-align", "left")
+    if not any(getattr(r, "underline", False) for r in getattr(block, "runs", [])):
+        style.setdefault("text-decoration", "none")
+
+
 def _paragraph_html(
     p: Paragraph,
     left_origin: float,
@@ -337,6 +361,7 @@ def _paragraph_html(
             # same factor AppKit's importer will multiply back in.
             style["margin-left"] = f"{indent * scale:.0f}pt"
 
+    _state_defaults(style, p)
     inner = _shade(_inline(_line_pairs(p.lines), base, scale), background)
     return f"<p{_style_attr(style)}>{inner}</p>"
 
@@ -743,6 +768,7 @@ def _list_item_html(
                 css = css.replace("lower", "upper")
             style["list-style-type"] = css
     background = shading.behind(_box(item.lines)) if shading else None
+    _state_defaults(style, item)
     inner = _shade(_inline(pairs, base, scale), background)
     plain = "".join(text for _, text in pairs).strip()
     lead = "•" if marker_kind(item.marker) == "bullet" else dropped.strip() or "•"
