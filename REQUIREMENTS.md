@@ -281,6 +281,23 @@ can achieve and must be treated as fixed inputs.
 - **FR-46** Per **C13**, block-level styling must be written on a paragraph and
   never on a container. Where space belongs above a table or a list, the
   paragraph before it carries it.
+- **FR-47** A list's nesting depth is structure and must be reproduced. Depth is
+  a property of the *document*, not of the selection: it must be measured over
+  the whole page, and across a page boundary where a list continues onto one, so
+  that whether an item's ancestors happened to be selected cannot change how deep
+  that item is. Only items carrying a marker take part; indented text without one
+  is a paragraph and keeps its indent by other means.
+- **FR-48** Where a destination derives a list's marker from its depth rather
+  than from the enumeration it is given, both must be stated, in every form the
+  destination might read. Reproducing depth without reproducing enumeration
+  renumbers the document, which **FR-31** forbids.
+- **FR-49** Every inherited character property must be stated outright, since a
+  pasted fragment takes anything unsaid from its insertion point. This covers
+  weight, slant, colour — including the default — and decoration. It does **not**
+  extend to position: where the document states no alignment or indent, the
+  output must state none, because a default supplied here is a claim about the
+  document that was never measured (**SR-1** in spirit; a fabricated position is
+  a fabrication like any other).
 
 ### 6.3 Output
 

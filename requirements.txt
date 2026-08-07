@@ -1,0 +1,25 @@
+# Everything the daemon imports. macOS only.
+#
+#     pip3 install -r requirements.txt
+#
+# `package.py` does not read this file -- it discovers what to ship by importing
+# the application and asking `sys.modules` where things came from, because a
+# hand-written list is wrong the first time anyone adds an import and the failure
+# only shows up on the machine you gave the bundle to.
+
+# Reads the real embedded font resource, which is the entire reason the project
+# works: PDFKit normalises every font to Helvetica and destroys bold/regular
+# before any application sees it.
+PyMuPDF==1.22.5
+
+# The event tap, the accessibility reads, the pasteboard, and AppKit's own
+# HTML->RTF importer.
+pyobjc-framework-Cocoa
+pyobjc-framework-Quartz
+
+# Embedded font tables, for recovering glyphs a PDF writer mapped to U+0000.
+fonttools
+
+# Deliberately absent: `openai`. Both model call sites are one POST of JSON, and
+# `switch/vlm.py` makes it with `urllib`. The SDK drags httpx and pydantic in for
+# about 15MB -- a quarter of what the whole application is allowed to weigh.

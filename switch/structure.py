@@ -856,27 +856,6 @@ def assign_list_depth(
     return stack
 
 
-def page_list_indents(page_blocks, top: float) -> tuple[float, ...]:
-    """The list items still open on the page at `top` -- a selection's ancestors.
-
-    Which of these actually encloses the selection is decided by
-    `assign_list_depth`, once it knows where the first selected item starts.
-
-    This is the whole answer to the failure that would otherwise have made the
-    fix useless in practice: dragging from "Duties and responsibilities of the
-    Treasurer" leaves the `5.` that owns it outside the capture, so its `a.`
-    children would have come out at depth 0 and Google Docs would have numbered
-    them `1. 2. 3.` -- which is exactly the paste that was reported.
-    """
-    above = [
-        b for b in page_blocks
-        if getattr(b, "kind", "") == "listitem"
-        and b.lines
-        and b.lines[0].bbox[1] < top - 1.0
-    ]
-    return tuple(assign_list_depth(above)) if above else ()
-
-
 def _continues(previous, block) -> bool:
     """Whether `block`'s marker is the next one after `previous`'s."""
     if previous.drawn_marker or block.drawn_marker:

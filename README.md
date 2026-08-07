@@ -6,6 +6,7 @@ Copy from a PDF and paste into Google Docs or Word with the formatting intact.
 
 ```bash
 cd ~/Desktop/Switch
+pip3 install -r requirements.txt
 ./switchd --allow-inference          # foreground, shows a log
 ./switchd --allow-inference &        # background
 ```
@@ -33,11 +34,24 @@ without that flag.
 
 ```bash
 python3 package.py                      # builds ~/Applications/Switch.app
+python3 package.py --universal          # keep Intel too, roughly +20MB
 open -a ~/Applications/Switch.app
 ```
 
-The bundle is worth it for one reason: the Accessibility grant attaches to
-`Switch.app` instead of to whichever terminal happened to launch the daemon.
+The Accessibility grant attaches to `Switch.app` instead of to whichever
+terminal happened to launch the daemon, which is the main reason to build it.
+
+The bundle is **self-contained** — about 52MB, holding its own interpreter, a
+trimmed standard library and every package the daemon imports, so it runs on a
+machine that has never had Python or PyMuPDF installed. Of that, 23MB is
+MuPDF's own static library and is the floor for anything built this way.
+
+It is **not yet something you can hand to a stranger**. The signature is ad-hoc,
+which is enough for the machine that built it and is refused by Gatekeeper on
+anything downloaded; distributing it needs a Developer ID certificate,
+`--options runtime` and `notarytool`. And nobody can grant Accessibility on the
+user's behalf — that is a manual step in System Settings, and there is no
+first-run screen explaining it.
 
 ### Permission
 
@@ -173,7 +187,7 @@ A whole-page capture is the easy case and hides a whole class of failure: it
 always contains every bullet, so it never notices that the one at the boundary
 of a real selection is missing.
 
-As of 2026-08-07 that is **242 checks across 26 cases**.
+As of 2026-08-07 that is **257 checks across 29 cases**.
 
 `render.py` is the newer half, and it exists because the rest of the suite reads
 markup while a user reads a rendering. Those are not the same thing: a style
@@ -242,6 +256,19 @@ pages need none.
   borders, ignores page-level fills, and applies a margin declared on a `<table>`
   to the paragraph inside every one of its cells. Everything block-level is
   therefore written on the paragraph rather than on the container.
+- **Google Docs reads the CSS spelling of a list's numbering, not the HTML
+  attribute.** `<ol type="a">` is ignored outright and every level is numbered
+  `1. 2. 3.`; `list-style-type:lower-alpha` is honoured. It does not derive the
+  style from the nesting depth either, so both the depth and the numbering have
+  to be stated, and both are (2026-08-07, confirmed against Docs itself).
+- **Say nothing about where a line sits unless the document said it.** Anything
+  left unstated is inherited from wherever the cursor was — which is why weight,
+  slant, colour and underline are all written out explicitly, including black,
+  which used to be omitted for being the default. Alignment is the exception and
+  is deliberately *not* defaulted: `_alignment` stays silent when the page states
+  nothing, because a guess about position is a claim about the document, and one
+  such guess moved a section rule in Docs on a page where it changed nothing at
+  all in a browser.
 - **Only apps that expose their source file** get full fidelity — Preview does.
   Anything else (Chrome's PDF viewer, chat apps) still captures correct text, and
   says in the log what was unavailable.
@@ -340,6 +367,16 @@ had rules or bands and 50 had nothing but alignment. The deterministic path is
 exact and covers almost nothing; everything else is left flat by default. A real
 column keeps the same left edge row after row, and that is the signal the old
 whitespace detector missed.
+
+**Outlines are done.** A nested list is one level deeper than the nearest item
+above it with a smaller left edge, measured over the whole page rather than over
+the selection — a drag begins where the reader wants it, so the item that owns
+the first selected one is routinely just outside, and whether an ancestor
+happened to be selected must not decide how deep its child is. Depth carries
+across a page break for the same reason. What remains is that the depth is
+measured, never read: a tagged PDF states its own outline and PyMuPDF 1.22
+exposes no way to link a tag to the text it covers, so the file's own answer is
+still unread.
 
 **Mathematics** is the fourth front, and more layout rules are not the answer
 there. `CLAUDE.md` has all of these arguments in full.
