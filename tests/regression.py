@@ -618,6 +618,86 @@ def case_ordered_list():
     ]
 
 
+def _list_depth(html: str) -> tuple[int, int]:
+    """(lists opened inside another list, deepest nesting) in some markup."""
+    depth = deepest = nested = 0
+    for m in re.finditer(r"<(?:ol|ul)\b|</(?:ol|ul)>", html):
+        if m.group(0).startswith("</"):
+            depth -= 1
+        else:
+            if depth > 0:
+                nested += 1
+            depth += 1
+            deepest = max(deepest, depth)
+    return nested, deepest
+
+
+def case_nested_lists():
+    """An outline must arrive as an outline, not as lists laid end to end.
+
+    Reported 2026-08-07 against the constitution's page 5, which is a four-level
+    outline -- `5.` at x=90, `a.` at 126, `i.` at 150, `1.` at 198. Every
+    sub-item pasted at the same indent as the heading it belongs to, and its
+    `a. b. c.` arrived as `1. 2. 3.`, because a destination that styles a list
+    by its nesting level sees one level and applies one style. Both clipboard
+    flavours were correct in isolation -- the HTML asked for `type="a"` and the
+    RTF carried `\\listtext a` -- which is why this is about depth and not about
+    the marker.
+
+    Built rather than shipped, so the geometry the rule turns on is stated here
+    instead of hidden in a binary: three indents, and a wrapped line that hangs
+    further in than the item it belongs to without being deeper than it.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page()
+    rows = [
+        (90, "5. Duties of the Treasurer"),
+        (126, "a. Manage club finances and do proper analyses to determine"),
+        (144, "spending habits for events;"),          # a wrap, not a level
+        (126, "b. Establish a system for accounting for all expenses;"),
+        (150, "i. including the equivalent return on those investments"),
+        (90, "6. Duties of the Freshman Representative"),
+        (126, "a. Gain experience of the administration of the Club;"),
+    ]
+    for offset, (x, line) in enumerate(rows):
+        page.insert_text((x, 100 + offset * 18), line, fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "outline.pdf"
+    doc.save(str(path))
+
+    whole = process(capture_page(path, 0))
+    nested, deepest = _list_depth(whole.rendered.html)
+
+    # The reported case was a *drag*, and its first item's parent was outside
+    # the selection -- which is the half of this that the page has to answer.
+    part = capture_between(path, 0, "a. Manage club finances", "for all expenses;")
+    part_html = process(part).rendered.html if part else ""
+    part_nested, part_deepest = _list_depth(part_html)
+
+    return [
+        ("integrity holds", whole.integrity_ok),
+        ("the outline nests", nested >= 2),
+        ("it reaches three levels", deepest >= 3),
+        # Four distinct indents appear in the source and exactly three are
+        # levels; the fourth is the wrap at x=144. This is a ceiling, so it
+        # only means anything beside the floor above it -- together they pin
+        # the depth to exactly 3. It stays because the wrap is excluded by
+        # something easy to lose: depth is read from `lines[0]`, and a later
+        # change reading the block's own left edge would put it at 4.
+        ("a wrapped line is not a level", deepest == 3),
+        ("the letters survive in the plain form",
+         "a. Manage" in whole.rendered.text and "1. Manage" not in whole.rendered.text),
+        # Without the page's own answer this drag has no ancestor at all and
+        # every item comes out at the top level, which is the reported paste.
+        ("a drag below its parent still nests", part_deepest >= 2),
+        ("the scaffolding draws no marker of its own",
+         part_html.count("list-style:none") == part_deepest - 1),
+        ("the scaffolding adds no characters",
+         "5." not in process(part).rendered.text if part else True),
+    ]
+
+
 def case_partial_boundaries():
     """Partial selections through each new structure.
 
@@ -1804,6 +1884,7 @@ CASES = [
     ("banded table", case_banded_table),
     ("cells hold documents", case_table_cells),
     ("ordered list", case_ordered_list),
+    ("nested lists", case_nested_lists),
     ("partial boundaries", case_partial_boundaries),
     ("symbol fonts", case_symbol_font),
     ("equation scripts", case_equation),

@@ -768,6 +768,69 @@ def _list_html(
     return f"<ol{attrs}{style_attr}>" + "".join(bodies) + "</ol>", note
 
 
+def _nested_list_html(
+    run: list[Paragraph], level: int, scale: float, shading: "Shading | None"
+) -> tuple[str, list[str], str, str, list[str]]:
+    """One list and everything nested inside it.
+
+    A deeper item goes *inside* the `<li>` above it rather than after it, which
+    is the only thing that tells a destination how deep it is. Google Docs
+    ignores `type="a"` on a pasted `<ol>` and numbers by level instead -- its
+    level 1 is `1.`, level 2 is `a.`, level 3 is `i.` -- so a flat run of lists
+    arrives numbered `1. 2. 3.` however the markup asks to be drawn. The
+    document this was found on uses exactly that scheme, because Google Docs
+    wrote it.
+
+    Returns (html, plain lines, characters dropped, markers added, notes).
+    """
+    bodies: list[str] = []
+    items: list[Paragraph] = []
+    plain: list[str] = []
+    dropped = added = ""
+    notes: list[str] = []
+
+    index = 0
+    while index < len(run):
+        item = run[index]
+        html, text, item_dropped, item_added = _list_item_html(item, scale, shading)
+        plain.append(text)
+        dropped += item_dropped
+        added += item_added
+        index += 1
+
+        # Everything deeper than this item belongs to it, however much deeper --
+        # a document may skip a level, and the items are still its children.
+        child_start = index
+        while index < len(run) and run[index].level > level:
+            index += 1
+        if index > child_start:
+            child_html, child_plain, child_dropped, child_added, child_notes = (
+                _nested_list_html(
+                    run[child_start:index], run[child_start].level, scale, shading
+                )
+            )
+            # Inside the `<li>`, so the destination reads it as a sub-list.
+            html = html[: -len("</li>")] + child_html + "</li>"
+            plain.extend(child_plain)
+            dropped += child_dropped
+            added += child_added
+            notes.extend(child_notes)
+
+        bodies.append(html)
+        items.append(item)
+
+    list_style = {"margin": "0 0 0.35em 0", "padding-left": "1.6em"}
+    background = (
+        shading.behind(_box([l for i in items for l in i.lines])) if shading else None
+    )
+    if background is not None:
+        list_style["background-color"] = f"#{background:06x}"
+    markup, note = _list_html(items, bodies, _style_attr(list_style))
+    if note:
+        notes.append(note)
+    return markup, plain, dropped, added, notes
+
+
 def _picture_html(pic: Picture, left_origin: float, span: float | None) -> str:
     """An image at its own size, aligned as the page places it."""
     import base64
@@ -1077,33 +1140,47 @@ def _flow(
         # run ends where the kind of enumeration changes, so a numbered list
         # following bullets does not inherit their markup.
         if b.kind == "listitem":
-            items: list[Paragraph] = []
-            bodies: list[str] = []
-            kind = marker_kind(b.marker)
+            run_start = index
+            base_level = b.level
+            # A run ends where the list does, not where the enumeration changes.
+            # It used to break on a change of marker kind, which is precisely
+            # what a change of *depth* looks like -- so an outline of
+            # "5." over "a." over "i." came out as three lists side by side
+            # instead of three inside each other, and every destination that
+            # styles a list by its level then numbered all three alike.
             while (
                 index < len(blocks)
                 and getattr(blocks[index], "kind", "") == "listitem"
-                and marker_kind(blocks[index].marker) == kind
+                and (
+                    blocks[index].level > base_level
+                    or marker_kind(blocks[index].marker) == marker_kind(b.marker)
+                )
+                and blocks[index].level >= base_level
             ):
-                item = blocks[index]
-                html, plain, dropped, added = _list_item_html(item, scale, shading)
-                items.append(item)
-                bodies.append(html)
-                text_parts.append(plain)
-                dropped_total += dropped
-                added_total += added
                 index += 1
-            list_style = {"margin": "0 0 0.35em 0", "padding-left": "1.6em"}
-            background = (
-                shading.behind(_box([l for i in items for l in i.lines]))
-                if shading
-                else None
+            run = blocks[run_start:index]
+
+            markup, plain, dropped, added, run_notes = _nested_list_html(
+                run, base_level, scale, shading
             )
-            if background is not None:
-                list_style["background-color"] = f"#{background:06x}"
-            markup, note = _list_html(items, bodies, _style_attr(list_style))
-            if note:
-                notes.append(note)
+            # The item that owns this run can be outside the selection -- drag
+            # from "Duties and responsibilities of the Treasurer" and the `5.`
+            # in front of it is not captured, though the page knows it is there.
+            # Its depth still has to reach the destination, because a
+            # destination that styles a list by level has no other way to know,
+            # so the missing levels are rebuilt as empty scaffolding. The
+            # markers are suppressed: nothing was selected at those levels and
+            # nothing may be invented (SR-1). Carries no characters, so like
+            # dividers and backdrops it costs the integrity check nothing.
+            for _ in range(base_level):
+                markup = (
+                    '<ol style="margin:0;padding-left:1.6em">'
+                    f'<li style="list-style:none">{markup}</li></ol>'
+                )
+            text_parts.extend(plain)
+            dropped_total += dropped
+            added_total += added
+            notes.extend(run_notes)
             html_parts.append(spaced(markup, start))
             continue
 

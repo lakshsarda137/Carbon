@@ -759,6 +759,123 @@ def _starts_list(line: Line) -> str:
     return m.group(1) if m else ""
 
 
+# Two left edges closer than this are the same level. A printer's arithmetic is
+# not exact and neither is a word processor's -- but a real level shift is a tab,
+# an order of magnitude larger.
+LIST_INDENT_TOLERANCE = 3.0
+
+# Nothing legitimate nests further than this. A cap turns a runaway into a flat
+# list, which loses shape; without one it invents a structure nobody wrote.
+MAX_LIST_DEPTH = 8
+
+
+def depth_key(line) -> int:
+    """A key for one line that survives slicing.
+
+    The capture's `Line` objects are rebuilt from sliced runs, so they are not
+    the page's objects and their left edge moves when a drag cuts into them --
+    which is exactly the case that needs the page's answer. The top of the line
+    does not move.
+    """
+    return round(line.bbox[1] * 10)
+
+
+def assign_list_depth(blocks, page_depths: dict[int, int] | None = None) -> list[float]:
+    """Give every list item its nesting depth, from where its marker starts.
+
+    An item is one level deeper than the **nearest item above it with a smaller
+    left edge**. That is the whole rule, and it needs no repetition to work: a
+    lone item at depth 4 still has four ancestors above it, and those ancestors
+    are the evidence. An earlier draft required a level to be used more than once
+    -- the test that separates a real column from noise in a table -- which is
+    the wrong question here and would have flattened any only child.
+
+    Two things are deliberately not read:
+
+    * **A wrapped line's own left edge.** A continuation hangs further in than
+      the marker it belongs to (126 for the item, 144 for its second line on the
+      constitution's page 5), so only `lines[0]` is ever measured.
+    * **Anything without a marker.** Indented text with no marker is a paragraph
+      and keeps its indent by other means. Depth is a property of list items, so
+      a document that merely indents oddly cannot manufacture one.
+
+    `page_depths` is the same measurement taken over the **whole page** and is
+    believed outright where it has an answer (`_page_list_depths`). A drag starts
+    where the reader wants it, not where the outline starts, so the `5.` that
+    owns a dragged `a.` is routinely outside the capture, and computing depth
+    from the capture alone puts its children at the top level. Same doctrine as
+    `unreported_markers`: whether an ancestor was selected must not decide how
+    deep its child is. Nothing from outside the selection is emitted -- the
+    ancestors are read for their positions and discarded.
+
+    Returns the ancestor stack as it stands after the last item.
+    """
+    stack: list[float] = []
+    previous = None
+    for block in blocks:
+        if getattr(block, "kind", "") != "listitem" or not block.lines:
+            continue
+        left = block.lines[0].bbox[0]
+
+        if page_depths is not None:
+            known = page_depths.get(depth_key(block.lines[0]))
+            if known is not None:
+                block.level = known
+                del stack[known:]
+                stack.extend([left] * (known + 1 - len(stack)))
+                previous = block
+                continue
+
+        # A marker that continues the one above it is at that one's level,
+        # whatever the arithmetic says. "a, b, c" cannot be a change of depth;
+        # a sequence that *restarts* is the signal that something changed.
+        if previous is not None and _continues(previous, block):
+            block.level = previous.level
+            del stack[block.level + 1 :]
+            stack[block.level] = left
+            previous = block
+            continue
+
+        while stack and stack[-1] >= left - LIST_INDENT_TOLERANCE:
+            stack.pop()
+        block.level = min(len(stack), MAX_LIST_DEPTH)
+        del stack[block.level :]
+        stack.append(left)
+        previous = block
+    return stack
+
+
+def page_list_indents(page_blocks, top: float) -> tuple[float, ...]:
+    """The list items still open on the page at `top` -- a selection's ancestors.
+
+    Which of these actually encloses the selection is decided by
+    `assign_list_depth`, once it knows where the first selected item starts.
+
+    This is the whole answer to the failure that would otherwise have made the
+    fix useless in practice: dragging from "Duties and responsibilities of the
+    Treasurer" leaves the `5.` that owns it outside the capture, so its `a.`
+    children would have come out at depth 0 and Google Docs would have numbered
+    them `1. 2. 3.` -- which is exactly the paste that was reported.
+    """
+    above = [
+        b for b in page_blocks
+        if getattr(b, "kind", "") == "listitem"
+        and b.lines
+        and b.lines[0].bbox[1] < top - 1.0
+    ]
+    return tuple(assign_list_depth(above)) if above else ()
+
+
+def _continues(previous, block) -> bool:
+    """Whether `block`'s marker is the next one after `previous`'s."""
+    if previous.drawn_marker or block.drawn_marker:
+        return False
+    kind = marker_kind(previous.marker)
+    if kind != marker_kind(block.marker) or kind == "bullet":
+        return False
+    return marker_value(block.marker) == marker_value(previous.marker) + 1
+
+
 def marker_length(text: str) -> int:
     """Length of a leading list marker and the space after it, or 0."""
     m = _MARKER.match(text)
@@ -1535,7 +1652,13 @@ def _insert_dividers(blocks: list[Block], rules) -> list[Block]:
     return out
 
 
-def analyse(lines: list[Line], rules=None, marks=None, bands=()) -> Analysis:
+def analyse(
+    lines: list[Line],
+    rules=None,
+    marks=None,
+    bands=(),
+    page_depths: dict[int, int] | None = None,
+) -> Analysis:
     """Recover structure from a selection's lines.
 
     Drawn tables are emitted directly, since a grid the document draws is
@@ -1624,6 +1747,11 @@ def analyse(lines: list[Line], rules=None, marks=None, bands=()) -> Analysis:
         elif id(line) not in claimed:
             buffer.append(line)
     flush()
+
+    # After the blocks are in reading order and before anything renders them:
+    # depth is a property of the run of list items as a whole, so it cannot be
+    # decided inside `build_paragraphs`, which sees one buffer between tables.
+    assign_list_depth(blocks, page_depths)
 
     result.blocks = _insert_dividers(blocks, rules)
     return result

@@ -39,6 +39,44 @@ from .structure import (
 )
 
 
+def _page_list_depths(doc, pageno, lines, marks) -> dict[int, int]:
+    """Every list item's nesting depth, measured on the whole page.
+
+    Depth is measured here rather than on the capture because a drag begins where
+    the reader wants it, not where the outline starts. The reported paste was a
+    drag from "Duties and responsibilities of the Treasurer": the `5.` in front of
+    it fell outside the selection, so within the capture its `a. b. c.` children
+    had no ancestor at all and came out at the top level -- and a destination that
+    styles a list by its level then numbers them `1. 2. 3.`, which is exactly what
+    arrived. The page always has the `5.`.
+
+    Same doctrine as `unreported_markers`: whether something happened to be
+    selected must not decide what the things around it *are*. Nothing here is
+    emitted -- the ancestors are read for their positions and discarded.
+
+    Keyed on the top of an item's first line, rounded to a tenth of a point,
+    because the capture's `Line` objects are built from sliced runs and are not
+    the page's objects. A baseline is stable under slicing; a left edge is not,
+    which is the whole reason this is needed.
+    """
+    from .evidence import extract_runs, group_lines
+    from .structure import assign_list_depth, build_paragraphs
+
+    if not lines:
+        return {}
+    page_lines = group_lines(extract_runs(doc, pageno))  # memoised per document
+    if len(page_lines) <= len(lines):
+        return {}  # the selection is the page: nothing outside it to learn from
+
+    blocks = build_paragraphs(page_lines, body_size(page_lines), marks)
+    assign_list_depth(blocks)
+    return {
+        round(b.lines[0].bbox[1] * 10): b.level
+        for b in blocks
+        if getattr(b, "kind", "") == "listitem" and b.lines
+    }
+
+
 def _box_covered(box, lines) -> bool:
     """Whether the selection actually takes in this box, not just a line of it.
 
@@ -717,7 +755,10 @@ def process(
         if boxes:
             analysis = _boxed_analysis(lines, boxes, rules, marks, bands)
         else:
-            analysis = analyse(lines, rules, marks, bands)
+            analysis = analyse(
+                lines, rules, marks, bands,
+                page_depths=_page_list_depths(doc, pageno, lines, marks),
+            )
         # Images the selection takes in travel with it. They carry no
         # characters, so like dividers this is fidelity the integrity check
         # never has to pay for.
