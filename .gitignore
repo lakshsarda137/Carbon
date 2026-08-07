@@ -1,0 +1,22 @@
+# Credentials. `.env.example` is the template and is tracked; `.env` never is.
+.env
+
+# Test documents. They are real PDFs and several are personal (a résumé, a
+# bank statement); the cases that need them look them up by name at run time.
+# `case_divider_through_a_space` builds its PDF instead, which is the pattern to
+# prefer for anything new.
+test_cases/*.pdf
+test_cases/**/*.pdf
+
+# Build output: `python3 package.py` writes a 50MB self-contained bundle.
+build/
+*.app/
+
+# Model sheets written by SWITCH_VLM_DUMP_DIR, and the glyph cache.
+captures/
+
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store

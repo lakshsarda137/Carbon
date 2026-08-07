@@ -1,0 +1,369 @@
+# Switch — selection fidelity capture
+
+Copy from a PDF and paste into Google Docs or Word with the formatting intact.
+
+## Run it
+
+```bash
+cd ~/Desktop/Switch
+./switchd --allow-inference          # foreground, shows a log
+./switchd --allow-inference &        # background
+```
+
+Then select in Preview and press one of:
+
+| key | for | shape |
+|---|---|---|
+| **⌥⇧C** | a document — Google Docs, Word, Gmail | headings, lists, tables, section rules |
+| **⌥⇧S** | a spreadsheet — Sheets, Excel | one row per line, cells split on tab stops, no blank rows |
+
+Then paste with **⌘V**.
+
+The two profiles say exactly the same thing; only the shape differs. A sheet has
+nowhere to draw a section rule or a bullet, and the document form's blank line
+between blocks leaves every other row of a sheet empty.
+
+A *Tink* means a rich capture. A *Pop* means plain text only. A *Basso* means
+nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log`.
+
+Drop `--allow-inference` to stay entirely offline. Nothing is sent anywhere
+without that flag.
+
+### As an app bundle
+
+```bash
+python3 package.py                      # builds ~/Applications/Switch.app
+open -a ~/Applications/Switch.app
+```
+
+The bundle is worth it for one reason: the Accessibility grant attaches to
+`Switch.app` instead of to whichever terminal happened to launch the daemon.
+
+### Permission
+
+Accessibility permission attaches to the **application that launches the
+process**, not to the script. Run from a terminal, grant it to Terminal (or
+iTerm); run the bundle, grant it to `Switch.app`. Granting one does not cover
+the other.
+
+Two things will make a grant that looks correct fail anyway, both of which
+`package.py` now handles:
+
+- The bundle must be **signed**, even ad-hoc, and must sit somewhere Launch
+  Services scans (`~/Applications`). A build directory elsewhere is registered
+  and then ignored.
+- Nothing may modify the bundle after signing. Python writing `__pycache__`
+  into it breaks the code seal, and macOS will not honour a TCC grant for a
+  bundle whose seal is broken — the symptom is a permission that is granted,
+  shows as granted, and is asked for again on every launch. The launcher sets
+  `PYTHONDONTWRITEBYTECODE`.
+
+The bundle is **ad-hoc signed**, so its identity changes whenever it is rebuilt,
+and a rebuild invalidates the grant. Re-granting after `package.py` is expected.
+
+## What it actually does
+
+Normal ⌘C from Preview loses formatting for a reason: the system's PDF text layer
+reports every typeface as Helvetica before any application sees it. Preview's own
+clipboard HTML therefore contains **zero bold, zero italic, no real font names and
+no tables**, with every visual line as its own paragraph.
+
+So this ignores that layer. On ⌥⇧C it:
+
+1. works out **which part of the document you pointed at**. When the selection
+   was made with the mouse that is a measurement, not a search: the daemon's
+   event tap already sees the drag, each page reports its own rectangle on
+   screen, and the two give the drag's endpoints in the page's own coordinates —
+   so the file is read directly and nothing is matched at all. It also reads the
+   **source file path** from the window, picking the window that actually holds
+   a selection, since the one the app calls "focused" is often a different open
+   document. Keyboard and ⌘A selections have no drag, and those fall back to
+   locating the reported text in the file, trying four strategies in order of
+   confidence and warning when only a weak one succeeded;
+2. reopens that PDF and reads the real embedded font resources, recovering
+   typeface, weight, slant, size, colour and underline, with exact glyph
+   geometry — and the colour painted *behind* each block, cell and list, so pale
+   type lifted off a dark panel stays legible instead of arriving white-on-white.
+   That backdrop is read off a render of the page rather than off the file's own
+   claim, because blend modes and soft masks routinely draw a fill in a colour
+   the content stream never mentions;
+3. rebuilds structure from that geometry — reading order, paragraph reflow,
+   headings, tables, lists and the rules drawn between sections. Spacing is part
+   of that: the white a document leaves between its groups is measured and
+   reproduced as the excess over that document's own usual gap, and so is line
+   spacing, because neither survives otherwise and a form without them arrives
+   as one grey slab. Emphasis is read the same way — relative: a card setting
+   its labels in Roboto-Regular and its answers in Roboto-Medium has no bold bit
+   set anywhere and no "Bold" in any font name, yet every reader sees the
+   answers as emphasised, so a face heavier than its own family's dominant
+   weight on that page is bold. Tables are read
+   from whatever the document draws its grid in: stroked rules, or the
+   alternating filled bands that nearly every table designed in the last decade
+   uses instead. A grid is recognised from the extent its own boundaries agree
+   on, so one drawn under a section rule or inside a box is still a grid, and
+   several set side by side stay separate. Word draws a table's border a cell
+   at a time, so a row boundary arrives in pieces with a break wherever a
+   column divider crosses it, and a divider frequently falls in the middle of
+   what the extractor reports as one run — both are settled against the ink the
+   document draws. Lists include bullets no application can report — some exist
+   only as vector art, some are private-use codepoints that mean "bullet" only
+   to a font left behind in the file, and some are real characters a word
+   processor stores *after* the text they introduce, so a selection ending on a
+   list item stops just short of that item's own bullet. Numbered lists stay
+   numbered;
+4. writes HTML, RTF and plain text to the clipboard at once, so each destination
+   takes the richest form it understands.
+
+There are two destination profiles rather than one per application, because
+Google Docs, Word and Gmail all want the same thing and already take different
+representations from the same single copy. Document versus spreadsheet is the
+split where the right answer genuinely differs.
+
+Typical capture takes 20–60 ms. A selection the application reports in an order
+the file does not use costs more, because pages have to be re-ordered to find it:
+about 800 ms worst observed, on a fourteen-page formula sheet. Only pages whose
+raw text plausibly holds the selection are ever ordered — reading a page's text
+costs a millisecond, ordering it costs a hundred — and each page-level parse is
+made once per document rather than once per reader, which is worth 200 ms on a
+page dense enough to need it.
+
+## The guarantee
+
+Every character in the output is traceable to a captured run. Before anything
+reaches the clipboard, **both** the rich result and the plain one are compared
+against the captured text as a character multiset — nothing may be dropped,
+duplicated or invented. If either check fails, the rich result is discarded and
+plain text is published instead.
+
+The two exceptions are enumerated rather than tolerated. A marker the list markup
+draws itself is removed from the text and added back into the comparison; a
+marker the plain form has to spell out is counted the other way.
+
+Structure that carries no characters — a section rule, a recovered bullet, the
+fill behind a block of text — is outside that comparison by construction, not by
+exemption. It is drawn by the markup, so there is nothing for it to add.
+
+The spreadsheet form is covered by the same check unchanged: it reshapes blocks
+into rows of cells and never rewords them, and the comparison discards
+whitespace, which is all that differs. The suite asserts the two profiles'
+character multisets are equal.
+
+Verified on 2026-08-06 across 236 pages of 160 assorted PDFs — zero integrity
+failures, zero errors, mean 52 ms per page and 356 ms at worst, and no page
+gaining a table it does not have.
+
+## Test suite
+
+```bash
+python3 tests/regression.py     # every past failure, through the real path
+python3 tests/render.py         # the paste laid out in Chrome at three widths, measured
+python3 tests/sweep.py          # 236 pages: integrity, cost, fabricated tables
+python3 tests/publish.py        # the daemon's publish path: RTF, real pasteboard
+open "$(python3 tests/preview.py)"   # source page vs paste, side by side
+```
+
+Every bug that has shipped is a case in `regression.py`, and each one runs
+through `process()` — the same entry point the daemon uses. That matters: every
+regression so far came from verifying one stage in isolation and assuming the
+whole path behaved the same way. It does not.
+
+Cases capture *part* of a page as well as all of it, and reconstruct the
+selection in the order the file stores runs rather than the order they read in.
+A whole-page capture is the easy case and hides a whole class of failure: it
+always contains every bullet, so it never notices that the one at the boundary
+of a real selection is missing.
+
+As of 2026-08-07 that is **242 checks across 26 cases**.
+
+`render.py` is the newer half, and it exists because the rest of the suite reads
+markup while a user reads a rendering. Those are not the same thing: a style
+attribute can be exactly right and the paste still broken. It lays the clipboard
+HTML out in headless Chrome at three destination widths and asserts what a
+reader would — nothing spills past the edge, and no line the document set as one
+line arrives as two. Three widths, not one, because a layout that only works at
+the width it was authored for is the bug. On its first run it found a paste
+2.7× wider than the body it was going into, on a document the rest of the suite
+had been passing for months.
+
+A passing assertion proves nothing on its own, so each one is written and then
+run against the code with its own mechanism switched off, to watch it go red.
+That discipline is what found a check that was vacuously true on this machine's
+corpus, a check whose search was capped at the first 400 files of a 2679-file
+corpus and so reported "no such case" rather than looking, and a check for "the
+RTF kept its table cells" that was really looking for a tab character anywhere
+in the string. Several checks carry a count in their own name — `(3 seen)` —
+so a corpus that contains none of the case says so rather than passing quietly.
+
+`tests/mutation.py` automated that across every assertion at once. It is kept
+for reference and is no longer run: it took tens of minutes to say what a
+five-line throwaway script says about one assertion in seconds.
+
+`preview.py` is the one that matters most when something looks wrong: it puts
+the source page beside the exact HTML the clipboard receives. Markup that reads
+correctly can still paste badly — see the Google Docs note under Caveats — and
+the only way to know is to look at it.
+
+The daemon does **not** reload. Restart it after touching anything in `switch/`,
+or the next test measures the old code.
+
+## About the model
+
+Tables whose cells are drawn with visible rules are read straight off the lattice
+— no model involved, and no guessing. The model is consulted only for regions
+that are aligned but *unruled*, where geometry genuinely cannot distinguish a
+table from a multi-column layout, since both are short text in aligned columns
+(`gpt-5.6-sol`, override with `OPENAI_VLM_MODEL`).
+
+It is sent **geometry only**: column extents, per-cell word counts, rule
+positions. It never sees your text, so it cannot fabricate content — that is
+prevented by construction, not by instruction. It returns a classification, and
+the table is then built from the captured runs.
+
+The bar to restructure anything is 90% confidence. Below that the region is left
+flat and the reason is logged. A missed table is a minor inconvenience; a
+fabricated one misrepresents the document. Lower `ACCEPT_CONFIDENCE` in
+`switch/structure.py` if you would rather have more tables and more risk.
+
+Budget: at most `SWITCH_VLM_MAX_CALLS` (default 4) requests per capture. Most
+pages need none.
+
+## Caveats
+
+- **Scanned/screenshot PDFs won't work.** There is no text layer to read, so
+  there is no selection to capture. Known and out of scope.
+- **Accessibility is read once, when the process starts.** Granting it to a
+  daemon that is already running does nothing — it will report itself trusted,
+  every window will return no attributes, and every capture will quietly fall
+  back to plain text with "does not expose a source file". Restart it. The same
+  applies after editing anything in `switch/`: the daemon does not reload.
+- **Fonts you don't have installed** fall back to a matching generic. Google Docs
+  has Lato and many others; Word may substitute.
+- **Google Docs re-interprets block-level CSS on a container.** It discards block
+  borders, ignores page-level fills, and applies a margin declared on a `<table>`
+  to the paragraph inside every one of its cells. Everything block-level is
+  therefore written on the paragraph rather than on the container.
+- **Only apps that expose their source file** get full fidelity — Preview does.
+  Anything else (Chrome's PDF viewer, chat apps) still captures correct text, and
+  says in the log what was unavailable.
+- **Tables are conservative by design.** A grid the document *draws* — in rules
+  or in bands — is recovered directly. One that is merely aligned needs the model
+  to confirm. Bulleted lists and multi-column layouts are deliberately *not*
+  treated as tables. Where a selection stops part-way through a table and takes
+  no cell from the second column, it is emitted flat rather than as a
+  one-column grid; the row shading still travels.
+- **Symbol glyphs are decoded; other private-use faces are not.** A Symbol-font
+  glyph reaches any extractor as `U+F0xx`, an empty box outside the font. Adobe
+  publishes the Symbol encoding, so `0xB4` *is* `×` and it is written as `×` —
+  recovering what the document says rather than guessing at it. Wingdings, a
+  barcode face and a TeX math font have no such table, so those pass through
+  unchanged and the log says how many will paste as boxes. A glyph opening a
+  line is a bullet either way, and the list markup redraws it.
+- **Selection order is not assumed, and neither is completeness.** An application
+  reports its selection in whatever order it reads the page — Preview reads a
+  rotated page column-major, every label first and then every value — and on a
+  formula it silently omits glyphs it could not order, so its text is a *subset*
+  of the document, not just a permutation of it. **A drag sidesteps all of that**
+  — it is measured, so there is nothing to agree about. Where there is no usable
+  drag, four strategies are tried in order of confidence: the app's own page
+  split, exact matching across several orderings, an approximate match of the
+  whole selection keeping the best page, and finally identification by content.
+  The last two warn that the boundaries are approximate, and drop anything in
+  the range the application shows no trace of — a contiguous range through a
+  two-column page otherwise brings the column beside it along.
+- **Mathematics is only partly handled.** Sub- and superscripts are recovered,
+  and Symbol operators are decoded. **Fractions, radicals and tall brackets are
+  not**: a fraction's numerator, its drawn bar and its denominator are three
+  separate things to the geometry, and `√` is usually vector art with no
+  character behind it at all — Preview cannot even select it. A dense formula
+  sheet will paste as legible, correctly-typeset fragments in roughly the right
+  order, not as the equations it shows. See `CLAUDE.md` for why more layout
+  rules are the wrong fix for this.
+- **Rotated (landscape) pages are handled.** MuPDF reports text and vector
+  drawings in the page's unrotated space, where a line of text runs vertically;
+  both are normalised into displayed space before anything reads them. About 9%
+  of pages in a real corpus are rotated, and without this they silently produce
+  transposed structure.
+- **Section rules are emitted as `<hr>`.** That is the one element every
+  destination maps onto a horizontal line; block-level CSS borders are discarded
+  by Google Docs on paste. A rule is only reproduced when it falls in the gap
+  between two blocks, which is what excludes a table's own lattice and an
+  underline within a paragraph. Across the sample above, 44 of 107 pages have
+  none, and no page ever produces more rules than the file actually draws.
+- **A ruled grid that is not recognised as a table still shows its rules**, as
+  separators between the rows rather than as cells. Closer to the source than
+  dropping them, but it is not a table, and it looks busier than one.
+- **A merged cell spanning a grid's full width lands in one column**, not
+  across all of them. A section header row inside a table therefore arrives
+  beside its row rather than over it. Merged cells are an open question
+  (`REQUIREMENTS.md` Q1), not something the geometry currently answers.
+- **There is no right-click entry, and there cannot be one from Python.** macOS
+  routes a Services provider by bundle identity, and the python.org framework
+  interpreter always reports its main bundle as `Python.app` / `org.python.python`
+  — whatever the executable's path, `PYTHONHOME` or `__CFBundleIdentifier` say.
+  `NSPerformService` answers NO and the menu item does nothing. Reaching the
+  context menu needs a small compiled helper that is the provider and forwards to
+  this daemon; see `CLAUDE.md`.
+- **Two blocks set side by side are separated only one level deep.** A page with
+  several such structures has only its widest corridor honoured; the rest keep
+  baseline order. A remittance stub reads correctly as a selection and still
+  interleaves when the whole page is captured.
+- The hotkeys are swallowed, so ⌥⇧C and ⌥⇧S do nothing else while the daemon runs.
+- Your existing clipboard is saved and restored if a capture yields nothing.
+
+## Where this is going
+
+**Taking the selection as coordinates is done** (`geometry.py`). A whole family
+of failures — wrong order, dropped glyphs, "could not be located", boundaries
+off by a few characters — sat in one stage: matching the string Preview reports
+against the file. A drag is now measured through each page's own rectangle on
+screen instead, and text matching survives only as the fallback for keyboard and
+⌘A selections. What that stage cannot do is verify itself: the accessibility
+read needs a human hand on the trackpad.
+
+**Fitting a destination that is not the page.** The largest family by volume.
+Column positions travel as percentages of whatever width the destination gives
+the text, but the type does not shrink with them — a page set 612pt wide pasted
+into a ~468pt Google Docs body has every column a third too narrow. Measured
+across 94 pages, 424 of 1176 tab-stop cells do not fit. `tests/render.py` lays
+the paste out in Chrome at three widths and measures it; it currently fails 4 of
+12 corpus pages, which is the honest score.
+
+**Read what the document states, everywhere it states something.** Constants
+standing in for measurements — a fixed margin where the page sets its own
+spacing, a fixed idea of "bold", no line spacing at all — and, subtler, reading
+the *wrong end* of what the page states: every tab stop was measured at its left
+edge, so one right-hand stop used six times became six columns. Any remaining
+constant in `emit.py` is a candidate.
+
+**Tables are only 4% drawn.** Of 52 tabular-looking regions across 71 pages, 2
+had rules or bands and 50 had nothing but alignment. The deterministic path is
+exact and covers almost nothing; everything else is left flat by default. A real
+column keeps the same left edge row after row, and that is the signal the old
+whitespace detector missed.
+
+**Mathematics** is the fourth front, and more layout rules are not the answer
+there. `CLAUDE.md` has all of these arguments in full.
+
+## Layout
+
+| file | role |
+|---|---|
+| `capture.py` | Accessibility: selection, source file, page rectangles, the drag, synthetic-copy fallback |
+| `geometry.py` | The drag in the document's own coordinates: screen point → page → caret → region |
+| `evidence.py` | PDF runs with true fonts and geometry; rules, marks, fills and backdrops, underlines; locating the selection |
+| `structure.py` | Reading order, reflow, headings, lists, dividers, drawn-grid detection |
+| `glyphs.py` | Characters the file's own text map lost: font tables first, a shape-verified model second |
+| `model.py` | `Run`, font analysis and weight, Symbol decoding, the folding used for matching |
+| `infer.py` | Geometry-only structural adjudication |
+| `emit.py` | HTML/plain rendering, measured spacing and leading, per-region shading, and the integrity checks |
+| `clipboard.py` | Multi-representation pasteboard read/write |
+| `pipeline.py` | Merges the evidence layers; chooses candidate pages and locates the selection |
+| `daemon.py` | Hotkeys, destination profiles, threading, feedback |
+
+`package.py` builds the app bundle: a compiled launcher, the interpreter copied
+in beside it, ad-hoc signed.
+
+Requirements are in `REQUIREMENTS.md`; its `FR-*`/`SR-*`/`C-*` ids are cited from
+the code comments. Working notes for whoever picks this up next — including the
+facts that cost hours to find and the mistakes that have actually shipped — are
+in `CLAUDE.md`.

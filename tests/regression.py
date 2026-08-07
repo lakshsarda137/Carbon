@@ -1,0 +1,1845 @@
+#!/usr/bin/env python3
+"""Every failure found so far, checked through the real pipeline.
+
+Each case here is a bug that shipped. They are run through `process()` -- the
+same entry point the daemon uses -- rather than through the individual stage that
+happens to be under suspicion, because every regression so far has come from
+verifying a stage in isolation and assuming the whole path behaved the same way.
+
+    python3 tests/regression.py
+
+Exits non-zero if any check fails.
+"""
+
+from __future__ import annotations
+
+import glob
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import fitz  # noqa: E402
+
+from switch.capture import Capture  # noqa: E402
+from switch.evidence import PageIndex, extract_runs, order_variants  # noqa: E402
+from switch.model import (  # noqa: E402
+    SYMBOL_PUA_BASE,
+    SYMBOL_TO_UNICODE,
+    is_symbol_font,
+)
+from switch.pipeline import process  # noqa: E402
+
+DOWNLOADS = Path.home() / "Downloads"
+COVER = DOWNLOADS / "Cover Letter Guidelines.pdf"
+BANK = DOWNLOADS / "AU Bank Statement Dec24.pdf"
+CIRCULAR = DOWNLOADS / "ANNUAL FUNCTION CIRCULAR (6-12) 09.10.23 (1).pdf"
+REMITTANCE = DOWNLOADS / "62339480208136532863.pdf"
+EQUATION = Path.home() / "Desktop" / "IMPORTANT_FORMULAE_FOR_COMPETITIVE_EXAMS.pdf"
+
+
+def capture_page(path: Path, pageno: int) -> Capture:
+    """A capture of a whole page, as the application would report it."""
+    doc = fitz.open(str(path))
+    index = PageIndex(order_variants(doc, pageno)[0])
+    return Capture(
+        text=index.raw,
+        document=path,
+        app_name="Preview",
+        layers=["document", "accessibility"],
+    )
+
+
+def capture_between(path: Path, pageno: int, first: str, last: str) -> Capture:
+    """A partial selection, reported in the order the file stores it (C8).
+
+    A whole page contains everything by definition and so cannot fail at a
+    boundary. Every boundary bug found so far has needed a drag that starts and
+    ends part-way through something.
+    """
+    doc = fitz.open(str(path))
+    raw = "".join(r.text for r in extract_runs(doc, pageno))
+    a, b = raw.find(first), raw.find(last)
+    if a < 0 or b < 0 or b + len(last) <= a:
+        return None
+    return Capture(
+        text=raw[a : b + len(last)],
+        document=path,
+        app_name="Preview",
+        layers=["document", "accessibility"],
+    )
+
+
+def rows_of(html: str) -> list[list[str]]:
+    """Every table row, as the list of its cells' style attributes."""
+    return [
+        re.findall(r"<td([^>]*)>", row)
+        for row in re.findall(r"<tr>(.*?)</tr>", html, re.S)
+    ]
+
+
+def cell_holding(html: str, needle: str) -> str | None:
+    """The style attribute of the cell a phrase is rendered in."""
+    for match in re.finditer(r"<td([^>]*)>(.*?)</td>", html, re.S):
+        if needle in re.sub(r"<[^>]+>", "", match.group(2)):
+            return match.group(1)
+    return None
+
+
+def cell_body(html: str, needle: str) -> str:
+    """The rendered contents of the cell a phrase appears in."""
+    for match in re.finditer(r"<td[^>]*>((?:(?!</td>).)*)</td>", html, re.S):
+        if needle in re.sub(r"<[^>]+>", "", match.group(1)):
+            return match.group(1)
+    return ""
+
+
+def unrenderable(text: str) -> list[str]:
+    """Characters no destination can draw: private-use codepoints.
+
+    A Symbol-font bullet is U+F0B7, which means "bullet" only to the font that
+    was left behind in the PDF. Anywhere else it is an empty box.
+    """
+    return [c for c in text if 0xE000 <= ord(c) <= 0xF8FF]
+
+
+def bold_fraction(result) -> float:
+    html = result.rendered.html
+    inside = sum(len(part.split("</b>")[0]) for part in html.split("<b>")[1:])
+    text = len(result.rendered.text) or 1
+    return inside / text
+
+
+# ---------------------------------------------------------------------------
+# Cases. Each returns a list of (description, passed) checks.
+# ---------------------------------------------------------------------------
+
+
+def case_bulleted_page():
+    """Bullets drawn as vector art, on a coloured panel."""
+    r = process(capture_page(COVER, 1))
+    html, text = r.rendered.html, r.rendered.text
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("recovers drawn bullets as a list", html.count("<li") >= 8),
+        ("carries the page background", "background-color" in html),
+        ("no bullet stranded on its own line", "\n•\n" not in text and not text.strip().startswith("•\n")),
+        ("emphasis stays a minority", bold_fraction(r) < 0.4),
+    ]
+
+
+def case_dark_panel():
+    """Pale type on a dark panel: unreadable if the backdrop is dropped."""
+    r = process(capture_page(COVER, 3))
+    html, text = r.rendered.html, r.rendered.text
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("keeps the leading heading", text.strip().startswith("About the")),
+        ("reaches the end of the page", "career fulfillment" in text),
+        ("carries the dark backdrop", "background-color:#222e65" in html),
+        ("splits the three list items", html.count("<li") >= 3),
+    ]
+
+
+def case_rotated_table():
+    """A ruled table on a 90-degree rotated page, read column-major by Preview."""
+    if not BANK.exists():
+        return [("bank statement present", True)]
+    r = process(capture_page(BANK, 0))
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("recovers the transaction table", r.tables >= 1),
+        ("table is a real grid", r.rendered.html.count("<td") >= 40),
+        # This one the document does draw, so it must say so.
+        ("a ruled table declares its border",
+         'border="1"' in r.rendered.html),
+        ("cells are tab separated for spreadsheets", "\t" in r.rendered.text),
+    ]
+
+
+def case_resume():
+    """Tab-stop layout: bold headings with roman dates set to the right."""
+    path = newest_resume()
+    if path is None:
+        return [("resume present", True)]
+    r = process(capture_page(path, 0))
+    html = r.rendered.html
+    lines = [l for l in r.rendered.text.split("\n") if l.strip()]
+    tabbed = [l for l in lines if "\t" in l]
+    items = html.split("<li")[1:]
+    paras = re.findall(r"<p[^>]*>", html)
+    centred = [p for p in paras if "text-align:center" in p]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("bullets become real list items", html.count("<li") >= 8),
+        (
+            "list markup supplies the bullet, not the text",
+            not any(">•" in item or "> •" in item for item in items),
+        ),
+        (
+            "dropped markers are accounted for",
+            all(c in "•\t •-–—0123456789.)abcdefghijklmnopqrstuvwxyz"
+                for c in r.rendered.dropped_markers),
+        ),
+        ("dates are set at the right margin", "text-align:right" in html),
+        # The name and the contact line are both centred on the page. Emitted as
+        # a left indent they landed off centre, and the indent taken out of the
+        # destination's width wrapped the contact line onto two.
+        ("the centred header lines are centred", len(centred) >= 2),
+        # Every line on this page that sits away from the left margin is a
+        # centred one, so any indent left in the output is a centring that was
+        # read as an indent instead -- which is exactly what wrapped the contact
+        # line. Stated as the absence of the mechanism, not as a property of the
+        # paragraphs that got it right, or it passes when there are none.
+        ("no line is placed by an indent", "margin-left" not in html),
+        # Google Docs separates every adjacent pair of tables with a paragraph of
+        # its own, which put a blank line between an employer and its job title.
+        ("no two tab-stop tables are left adjacent", "</table><table" not in html),
+        # `border:none` is the weakest value under border-collapse and loses to
+        # the destination's own default, so a tab-stop table arrived as a drawn
+        # grid. Nothing here is a grid the document drew.
+        (
+            "every table on this page declares no border",
+            all('border="0"' in t for t in re.findall(r"<table[^>]*>", html)),
+        ),
+        (
+            "and says so in a form border-collapse cannot override",
+            "border:none" not in html.replace("border:none;border-top", ""),
+        ),
+        (
+            "consecutive tab-stop pairs share one table",
+            html.count("<tr") > html.count("<table"),
+        ),
+        ("keeps tab-stop pairs on one line", any("\t" in l for l in lines)),
+        ("does not strand a bullet", not any(l.strip() == "•" for l in lines)),
+        ("states weight explicitly", "font-weight:normal" in html),
+        ("emphasis stays a minority", bold_fraction(r) < 0.35),
+        ("tab-stop lines do not swallow the next line", all(l.count("\t") <= 1 for l in tabbed)),
+        (
+            "a bold label starts its own line",
+            sum(1 for l in lines if l.split(":")[0].isupper() or ":" in l[:24]) >= 3,
+        ),
+    ]
+
+
+def newest_resume(*needles: str) -> Path | None:
+    """The newest résumé in Downloads, optionally one containing given text.
+
+    The résumé is rewritten every few days, and a case anchored to a sentence
+    in it goes red the next time that sentence is edited out -- which reads as
+    a code regression and is not one. Where a case needs particular content,
+    it names it and takes the newest revision that still has it.
+    """
+    resumes = sorted(
+        glob.glob(str(DOWNLOADS / "Resume*.pdf")),
+        key=lambda p: Path(p).stat().st_mtime,
+        reverse=True,
+    )
+    for path in resumes:
+        if not needles:
+            return Path(path)
+        try:
+            raw = "".join(r.text for r in extract_runs(fitz.open(path), 0))
+        except Exception:
+            continue
+        if all(n in raw for n in needles):
+            return Path(path)
+    return None
+
+
+def case_partial_selection():
+    """A selection ending part-way down a list, reported in the file's order.
+
+    Three separate failures met here, all visible in one paste. The application
+    reports what lies between the drag's endpoints *in the order the file stores
+    them*, and this file -- like every Word document -- stores each bullet after
+    the text it introduces. So the last item's bullet falls past the end of the
+    selection and never arrives, which used to leave that item a bare paragraph
+    while every item above it was a list item.
+    """
+    path = newest_resume("EDUCATION", "poll to update themselves")
+    if path is None:
+        return [("a resume carrying this case is present", False)]
+
+    doc = fitz.open(str(path))
+    raw = "".join(r.text for r in extract_runs(doc, 0))
+    start = raw.find("EDUCATION")
+    end = raw.find("poll to update themselves") + len("poll to update themselves")
+
+    cap = Capture(
+        text=raw[start:end],
+        document=path,
+        app_name="Preview",
+        layers=["document", "accessibility"],
+    )
+    r = process(cap)
+    html, text = r.rendered.html, r.rendered.text
+    lines = [l for l in text.split("\n") if l.strip()]
+    items = [l for l in lines if l.startswith("• ")]
+    # The document's own face, before the generic fallback. Escaped, so the
+    # apostrophes around it arrive as &#x27; -- matching on ";" instead would
+    # stop inside that entity and find one value however many there are.
+    families = set(re.findall(r"font-family:&#x27;([^&]+)&#x27;", html))
+
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the capture is fast", r.elapsed < 1.0),
+        # 1. The rule under each section heading is part of the document.
+        ("section rules are reproduced", html.count("<hr") == 2),
+        # 2. A wrapped line beginning on an emphasised word is not a new
+        #    paragraph: "...through root cause / analysis and shrinking..."
+        ("a wrapped line is not split at emphasis", "root cause" in " ".join(
+            i for i in items if "and shrinking the monitoring agent" in i
+        )),
+        ("no orphaned continuation line", not any(
+            l.startswith("analysis and shrinking") for l in lines
+        )),
+        # 3. Every bullet in the selection is a list item, including the last,
+        #    whose marker the application never reported.
+        ("every bulleted item is a list item", html.count("<li") == 6),
+        ("the final item keeps its bullet", any(
+            i.startswith("• Shrank fleet-wide") for i in items
+        )),
+        ("no item is left as a bare paragraph", not any(
+            l.startswith("Shrank fleet-wide") for l in lines
+        )),
+        # One typeface must reach the destination under one name.
+        ("one family name per typeface", len(families) == 1),
+        # A selection's own extent is the only column there is, and this one
+        # holds nothing centred. Symmetry has to be measured against margins the
+        # selection actually reaches, or a short line near the middle of a narrow
+        # drag reads as centred and moves.
+        ("nothing in a body selection is centred", "text-align:center" not in html),
+    ]
+
+
+def case_side_by_side_blocks():
+    """Two blocks set side by side, read as one interleaved stream.
+
+    Reported on a remittance stub: the payee block sits at the left, the amounts
+    block at the right, and reading by baseline alone put "Customer Name:
+    ABSECON CITY PUBLIC SCHOOL DISTRICT" between "Due Date" and "Taxes", and the
+    PO number between "Taxes" and "Shipping/Handling". That is not a layout
+    error -- it changes what the document says.
+
+    The corridor between the two blocks is 130pt wide, but the heading centred
+    above them both sits inside it, so judged over the whole selection there is
+    no corridor at all. It is only visible over the range of y where nothing
+    crosses.
+    """
+    if not REMITTANCE.exists():
+        return [("remittance stub present", True)]
+
+    doc = fitz.open(str(REMITTANCE))
+    index = PageIndex(order_variants(doc, 0)[0])
+    start = index.raw.find("tear along")
+    end = index.raw.find("19182-5640")
+    if start < 0 or end < 0:
+        return [("remittance stub has the expected text", False)]
+    r = process(
+        Capture(
+            text=index.raw[start:end + len("19182-5640")],
+            document=REMITTANCE,
+            app_name="Preview",
+            layers=["document", "accessibility"],
+        )
+    )
+    lines = [l for l in r.rendered.text.split("\n") if l.strip()]
+
+    def at(needle):
+        for i, l in enumerate(lines):
+            if needle in l:
+                return i
+        return -1
+
+    payee = [at("Customer Name:"), at("and PO Number"), at("Make Checks"),
+             at("Payable To:"), at("PO BOX 825640"), at("PHILADELPHIA")]
+    amounts = [at("Taxes :"), at("Shipping/Handling"), at("Invoice Amount"),
+               at("Balance DUE"), at("Remittance Amount")]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the capture is fast", r.elapsed < 1.0),
+        ("every expected line is present", all(i >= 0 for i in payee + amounts)),
+        # The payee block reads as one run, not scattered through the amounts.
+        (
+            "the payee block is contiguous",
+            sorted(payee) == list(range(min(payee), min(payee) + len(payee))),
+        ),
+        (
+            "no payee line falls inside the amounts block",
+            max(payee) < min(amounts) or min(payee) > max(amounts),
+        ),
+        # The specific reported symptom, named.
+        (
+            "the customer name does not land between Due Date and Taxes",
+            not (at("Due Date") < at("Customer Name:") < at("Taxes :")),
+        ),
+        ("no table is invented", r.tables == 0),
+        ("nothing on the stub is drawn as a grid",
+         all('border="0"' in t for t in re.findall(r"<table[^>]*>", r.rendered.html))),
+    ]
+
+
+def case_page_border_lattice():
+    """A page border read as a cell edge, chaining unrelated grids into one.
+
+    The invoice's line-item grid ends at the tear-off rule. But the page border
+    at x=16.5 runs from the top of that grid straight down through the rule and
+    into the remittance box below it, and one vertical spanning two horizontals
+    was enough to join them. The result was a four-row table whose last two rows
+    were the perforation notice and the "REMITTANCE STUB" heading -- content
+    that belongs to no table at all.
+
+    A cell is bounded on both sides, so joining two rules takes two verticals.
+    """
+    if not REMITTANCE.exists():
+        return [("remittance stub present", True)]
+    r = process(capture_page(REMITTANCE, 0))
+    html = r.rendered.html
+    cells = [
+        re.sub(r"<[^>]+>", "", c)
+        for c in re.findall(r"<td[^>]*>((?:(?!</td>).)*)</td>", html, re.S)
+    ]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the capture is fast", r.elapsed < 1.0),
+        ("the line-item grid is still a table", r.tables >= 1),
+        # The two that were swallowed.
+        (
+            "the perforation notice is not a table cell",
+            not any("tear along this perforation" in c for c in cells),
+        ),
+        (
+            "the remittance heading is not a table cell",
+            not any("REMITTANCE STUB" in c for c in cells),
+        ),
+        ("both are still present in the output",
+         "tear along this perforation" in r.rendered.text
+         and "REMITTANCE STUB" in r.rendered.text),
+    ]
+
+
+def case_spreadsheet_profile():
+    """The same selection laid out for a grid instead of for a page.
+
+    A sheet wants cells. The document form joins blocks with a blank line, which
+    left every other row of the sheet empty, and its dividers and list markup
+    mean nothing in a grid at all.
+
+    The strong check is the last one: the grid must say *exactly* what the
+    document form says. Only the shape may differ, never the characters.
+    """
+    if not BANK.exists():
+        return [("bank statement present", True)]
+    from collections import Counter
+
+    from switch.emit import html_text
+    from switch.model import fold
+
+    # Through the daemon's own entry point, not only through process(): the
+    # hotkey is what the user actually presses, and a profile that never
+    # reaches run_capture is a profile that does not exist.
+    from switch import daemon as daemon_mod
+
+    log = daemon_mod.Log(Path("/dev/null"), echo=False)
+    fixed = capture_page(BANK, 0)
+    original_capture = daemon_mod.capture
+    daemon_mod.capture = lambda *a, **k: fixed
+    try:
+        through_daemon, _ = daemon_mod.run_capture(False, log, "spreadsheet")
+        doc_daemon, _ = daemon_mod.run_capture(False, log, "document")
+    finally:
+        daemon_mod.capture = original_capture
+
+    doc = process(capture_page(BANK, 0))
+    r = process(capture_page(BANK, 0), profile="spreadsheet")
+    html = r.rendered.html
+    rows = r.rendered.text.split("\n")
+    trs = re.findall(r"<tr>(.*?)</tr>", html, re.S)
+    widths = [len(re.findall(r"<td[^>]*>", tr)) for tr in trs]
+
+    daemon_rows = through_daemon.rendered.text.split("\n")
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("no row is blank", all(row.strip() for row in rows)),
+        # The hotkey path, and the two profiles actually differing on it.
+        (
+            "the daemon's own path produces the grid",
+            all(row.strip() for row in daemon_rows) and len(daemon_rows) > 20,
+        ),
+        (
+            "and the document profile still does not",
+            any(not row.strip() for row in doc_daemon.rendered.text.split("\n")),
+        ),
+        (
+            "a distinct hotkey selects the spreadsheet profile",
+            # `.get`, so removing the binding fails this check rather than
+            # raising out of the whole case -- an assertion that explodes is not
+            # an assertion that went red.
+            daemon_mod.PROFILE_FOR_KEY.get(daemon_mod.KEY_S) == "spreadsheet"
+            and daemon_mod.PROFILE_FOR_KEY.get(daemon_mod.KEY_C) == "document",
+        ),
+        ("the html and the text agree on how many rows", len(trs) == len(rows)),
+        (
+            "and on how many cells each row has",
+            widths == [row.count("\t") + 1 for row in rows],
+        ),
+        # The transaction grid is what a sheet is actually for.
+        (
+            "the transaction table keeps its seven columns",
+            sum(1 for w in widths if w == 7) >= 10,
+        ),
+        # Page furniture has no meaning in a grid.
+        (
+            "no document furniture reaches the sheet",
+            "<hr" not in html and "<li" not in html and "<p " not in html,
+        ),
+        (
+            "the grid says exactly what the document form says",
+            Counter(fold(html_text(html)))
+            == Counter(fold(html_text(doc.rendered.html)))
+            + Counter(fold(doc.rendered.dropped_markers)),
+        ),
+    ]
+
+
+def case_banded_table():
+    """A table drawn in fills rather than strokes, on a tinted page.
+
+    Reported as a paste that lost both: the two checklists arrived as a stack of
+    loose paragraphs, and the near-white type of each dark header row was
+    repainted onto the page's own pale tint, where it could not be read at all.
+    """
+    r = process(capture_page(COVER, 1))
+    html = r.rendered.html
+    rows = rows_of(html)
+    header = cell_holding(html, "IS YOUR COVER LETTER") or ""
+    fills = set(re.findall(r"background-color:(#[0-9a-f]{6})", html))
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("both checklists are tables", r.tables == 2),
+        # A banded table draws its rows in colour and has no rules at all.
+        ("a banded table declares no border",
+         all('border="0"' in t for t in re.findall(r"<table[^>]*>", html))),
+        ("every row is a real grid row", len(rows) == 12),
+        ("each row has the question and both answer cells",
+         all(len(cells) == 3 for cells in rows)),
+        # The failure that made this unreadable: pale type on the page tint.
+        ("the dark header keeps its own backdrop",
+         "background-color:#222e65" in header),
+        ("the header is not painted with the page tint",
+         "#edcf54" not in header),
+        ("row bands are reproduced, not flattened to one colour", len(fills) >= 4),
+        # The fills this page declares are pale blue and off-white; the page
+        # composites them and draws ochre. What the reader sees is the answer.
+        ("bands carry the colour the page draws, not the one it declares",
+         "#eed670" in fills and "#f8f7f3" not in fills),
+        ("a banded table is not given borders it does not have",
+         "1px solid" not in html),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+def case_table_cells():
+    """A ruled table whose cells hold bulleted lists and underlined headings.
+
+    Three failures met in one document: the table broke in two at the first cell
+    containing an underlined word, its tallest row was dropped out of the table
+    entirely, and every cell holding a list arrived as one paragraph with the
+    bullets -- unrenderable Symbol-font codepoints -- collected at its front.
+    """
+    if not CIRCULAR.exists():
+        return [("circular present", True)]
+    r = process(capture_page(CIRCULAR, 0))
+    html, text = r.rendered.html, r.rendered.text
+    saturday = cell_body(html, "Dress Rehearsal")
+    underlined = re.findall(r"<u>(?:<[^>]+>)*([^<]*)", html)
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the schedule is one table, not two fragments", r.tables == 1),
+        # Counted inside the *ruled* table -- a stray line re-wrapped in a
+        # borderless stop row still has <tr>s, and counting those let this pass
+        # with the schedule's tallest row dropped.
+        ("no row falls out of the table",
+         sum(t.count("<tr") for t in
+             re.findall(r'<table border="1".*?</table>', html, re.S)) >= 8),
+        ("a cell holding a list renders it as a list",
+         html.count("<li") >= 9),
+        # Sorting a row's lines by x alone put all three bullets ahead of all
+        # three sentences, so the cell read as three markers then three texts.
+        ("a cell's items keep their order down the page",
+         [re.sub(r"<[^>]+>", "", i)[:14]
+          for i in re.findall(r"<li[^>]*>(.*?)</li>", saturday, re.S)]
+         == ["School Working", "Dress Rehearsa", "Timings : 8:00"]),
+        ("no unrenderable glyph reaches the output",
+         not unrenderable(html) and not unrenderable(text)),
+        # A row boundary sits exactly where the last line of a cell would want an
+        # underline, and every one of them used to be read as one.
+        ("underlines are the document's own, not the table's row rules",
+         sorted(u.strip() for u in underlined)
+         == ["Annual Function", "Handing over of students"]),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+def case_ordered_list():
+    """A numbered list must not arrive as bullets.
+
+    The marker is dropped so the list markup can draw its own -- which is right
+    for a bullet, since it says nothing beyond "this is an item", and wrong for
+    a number, which renumbers the document in a way no reader can detect.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "Termination clauses", fontname="helv", fontsize=13)
+    for offset, line in enumerate(
+        ["3. Notice must be given in writing.",
+         "4. Either party may terminate.",
+         "5. Refunds are not payable."]
+    ):
+        page.insert_text((72, 130 + offset * 18), line, fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "ordered.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0))
+    html, text = r.rendered.html, r.rendered.text
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("a numbered list is an ordered list", "<ol" in html),
+        ("it is not turned into bullets", "<ul" not in html),
+        ("it resumes at the document's own number", 'start="3"' in html),
+        ("the plain form keeps the numbers, not bullets",
+         "3. Notice" in text and "• Notice" not in text),
+    ]
+
+
+def case_partial_boundaries():
+    """Partial selections through each new structure.
+
+    A whole page contains everything by definition, so it cannot fail at a
+    boundary. These stop part-way through a banded table, a ruled table's list
+    cell, and a rotated transaction table.
+    """
+    checks = []
+    jobs = [
+        # label, file, page, first phrase, last phrase, does the page paint?
+        ("banded table", COVER, 1,
+         "How does your experience", "Free of spelling and grammar errors?", True),
+        ("list inside a cell", CIRCULAR, 0,
+         "Dress Rehearsal", "Food will be provided in school.", False),
+        ("rotated ruled table", BANK, 0, "03 Dec 2024", "MONEY TRANSFER", False),
+    ]
+    for label, path, pageno, first, last, painted in jobs:
+        if not path.exists():
+            continue
+        cap = capture_between(path, pageno, first, last)
+        if cap is None:
+            checks.append((f"{label}: anchors found", False))
+            continue
+        r = process(cap)
+        html, text = r.rendered.html, r.rendered.text
+        checks.append((f"{label}: integrity holds", r.integrity_ok))
+        checks.append((f"{label}: stays fast", r.elapsed < 1.0))
+        checks.append(
+            (f"{label}: no unrenderable glyph", not unrenderable(html + text))
+        )
+        # A backdrop is stated where the page paints one and nowhere else --
+        # inventing a fill is as wrong as dropping one.
+        checks.append(
+            (f"{label}: backdrop stated exactly where the page paints one",
+             ("background-color" in html) == painted)
+        )
+    # The banded table loses its answer columns when they fall outside the drag,
+    # and must then be flat rather than a one-column grid invented from nothing.
+    r = process(capture_between(COVER, 1, "How does your experience",
+                                "Free of spelling and grammar errors?"))
+    fills = set(re.findall(r"background-color:(#[0-9a-f]{6})", r.rendered.html))
+    checks.append(("a partial band keeps its row colours", len(fills) >= 3))
+    checks.append(("no column is invented from a partial band", r.tables == 0))
+    return checks
+
+
+def _pua_faces(doc, pageno) -> set:
+    """The font names that private-use glyphs on this page are set in."""
+    faces = set()
+    try:
+        data = doc[pageno].get_text("dict")
+    except Exception:
+        return faces
+    for block in data.get("blocks", []):
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                if unrenderable(span.get("text", "")):
+                    faces.add(span.get("font", ""))
+    return faces
+
+
+def symbol_pages() -> tuple:
+    """Three kinds of page carrying private-use glyphs, sought out on this machine.
+
+    Scanned rather than fixed, because which documents are on a machine is an
+    accident. All three are needed, and they have different outcomes:
+
+      marker   Symbol glyphs opening a line -- the list markup draws its own.
+      content  Symbol glyphs mid-line -- decoded to what Symbol says they are.
+      foreign  glyphs from a face whose encoding is *not* published, which is
+               the half of the rule that must still be preserved and reported.
+
+    `foreign` is returned as None when this machine has no such page, and the
+    caller says so in the check name rather than passing on an absence.
+    """
+    marker = content = foreign = None
+    for name in sorted(glob.glob(str(DOWNLOADS / "*.pdf"))):
+        if marker and content and foreign:
+            break
+        try:
+            doc = fitz.open(name)
+        except Exception:
+            continue
+        for pageno in range(min(doc.page_count, 2)):
+            try:
+                text = doc[pageno].get_text()
+            except Exception:
+                continue
+            if len(unrenderable(text)) < 3:
+                continue
+            faces = _pua_faces(doc, pageno)
+            if faces and not all(is_symbol_font(f) for f in faces):
+                if foreign is None:
+                    foreign = (Path(name), pageno)
+                continue
+            # A glyph with words before it on its line is content; one that opens
+            # a line is a marker.
+            embedded = any(
+                re.search(r"\S[ \t]*[\ue000-\uf8ff]", line)
+                for line in text.split("\n")
+            )
+            if embedded and content is None:
+                content = (Path(name), pageno)
+            elif not embedded and marker is None:
+                marker = (Path(name), pageno)
+    return marker, content, foreign
+
+
+def case_symbol_font():
+    """Pages whose glyphs come from Symbol, or from a face like Wingdings.
+
+    A private-use codepoint means "the glyph at this position in whatever font
+    was left behind in the PDF", and outside that font it is an empty box. What
+    can be done about it depends entirely on the face:
+
+    **Symbol's encoding is published.** It is the same in every implementation
+    and every glyph in it has a settled Unicode equivalent -- 0xB4 *is* U+00D7
+    MULTIPLICATION SIGN. Writing the real character is recovering what the
+    document says, not inventing a substitute for it, so it is decoded.
+
+    **Wingdings and its kind are arbitrary.** Their codepoints mean whichever
+    dingbat that face draws, nothing is settled, and a substitute really would
+    change what the document says. Those travel unchanged and the loss is
+    reported instead of hidden (SR-1, SR-2).
+
+    A glyph opening a line is a marker either way: the list markup draws its own
+    and the character is enumerated in `dropped_markers`.
+    """
+    marker, content, foreign = symbol_pages()
+    checks = []
+
+    for label, hit in (("markers", marker), ("content", content)):
+        if hit is None:
+            checks.append((f"no page here uses Symbol as {label}", False))
+            continue
+        path, pageno = hit
+        r = process(capture_page(path, pageno))
+        doc = fitz.open(str(path))          # held: the page dies with it
+        source = doc[pageno].get_text()
+        # What Symbol says each of the page's glyphs is. Asserted directly
+        # rather than as a count, so a decode that produced the wrong character
+        # fails just as loudly as one that dropped it.
+        want = [
+            SYMBOL_TO_UNICODE.get(ord(c) - SYMBOL_PUA_BASE, c)
+            for c in unrenderable(source)
+        ]
+        have = r.rendered.text + r.rendered.dropped_markers
+        checks += [
+            (f"{label} ({path.name}): integrity holds", r.integrity_ok),
+            (f"{label}: every glyph arrives as the character Symbol says it is",
+             all(have.count(c) >= want.count(c) for c in set(want))),
+            (f"{label}: none is left as a private-use codepoint",
+             not unrenderable(r.rendered.text)),
+            (f"{label}: and nothing is reported as unrenderable",
+             not any("symbol font" in w for w in r.warnings)),
+        ]
+
+    if marker is not None:
+        path, pageno = marker
+        html = process(capture_page(path, pageno)).rendered.html
+        checks += [
+            ("a symbol bullet becomes a real list item", html.count("<li") >= 3),
+            ("no symbol glyph is left as a marker character",
+             not any(
+                 unrenderable(re.sub(r"<[^>]+>", "", item)[:1])
+                 for item in re.findall(r"<li[^>]*>(.*?)</li>", html, re.S)
+             )),
+        ]
+
+    # The other half of the rule. Absence is stated, never passed over: an
+    # assertion over "whatever is on this machine" proves nothing until the case
+    # is known to be present.
+    # Which faces are decoded, asserted directly and unconditionally. It is the
+    # whole of what keeps a barcode or a dingbat from being rewritten as Greek,
+    # and "SymbolicIcons" -- a real subsetted icon face -- begins with the same
+    # six letters as the one font whose encoding is published.
+    checks.append(
+        ("only Symbol is decoded; a face with an arbitrary encoding is not",
+         is_symbol_font("SymbolMT")
+         and is_symbol_font("ABCDEF+Symbol-Regular")
+         and is_symbol_font("", "symbol")
+         and not is_symbol_font("Wingdings-Regular")
+         and not is_symbol_font("ZapfDingbats")
+         and not is_symbol_font("ABCDEF+SymbolicIcons"))
+    )
+
+    if foreign is None:
+        # Said plainly rather than passed over: an assertion about "whatever is
+        # on this machine" proves nothing until the case is known to be here.
+        checks.append(
+            ("no page here uses an unpublished encoding, so the preserved-and-"
+             "reported half of the rule is untested", False)
+        )
+    else:
+        path, pageno = foreign
+        r = process(capture_page(path, pageno))
+        checks += [
+            (f"foreign ({path.name}): integrity holds", r.integrity_ok),
+            ("a glyph from an unpublished encoding is preserved, not substituted",
+             len(unrenderable(r.rendered.text)) > 0),
+            ("and the fact that it will not render is reported",
+             any("symbol font" in w for w in r.warnings)),
+        ]
+    return checks
+
+
+def case_equation():
+    """A formula whose every glyph is a positioned line of its own.
+
+    An equation editor does not write "x" and its subscript "1" as one line; it
+    writes two, at two baselines, in two sizes, and it writes them in whatever
+    order suits it -- here every superscript first, then every subscript, then
+    every base. Read as ordinary lines they become one paragraph per glyph, in
+    storage order, and the geometric mean pasted as
+
+        Geometric Mean = n 1 2 3 nx x x ...... x
+
+    which is not a layout error but a change to what the document says. Two
+    rules recover it: a smaller piece riding inside the vertical band of the
+    text beside it is a script of that text, and a piece that merely abuts its
+    neighbour is still on the same line as it.
+    """
+    if not EQUATION.exists():
+        return [(f"skipped: {EQUATION.name} is not on this machine", False)]
+
+    # Anchored on text that reads the same whether or not Symbol is decoded --
+    # an anchor written in one encoding vanishes under a mutation that restores
+    # the other, and the case then reports "not found" instead of failing.
+    raw = "".join(r.text for r in extract_runs(fitz.open(str(EQUATION)), 1))
+    start = raw.find("Geometric Mean")
+    end = raw.find("4.", start)
+    if start < 0 or end < 0:
+        return [("skipped: the formula was not found in the file", False)]
+    cap = Capture(
+        text=raw[start:end],
+        document=EQUATION,
+        app_name="Preview",
+        layers=["document", "accessibility"],
+    )
+    r = process(cap)
+    html, text = r.rendered.html, r.rendered.text
+
+    # Where each base and its own subscript land, in the plain form.
+    bases = ["x1", "x2", "x3", "xn"]
+    positions = [text.find(b) for b in bases]
+
+    # The same formula, captured as a whole page. Rows are banded on where a
+    # line's box starts, and a subscript's box starts half its own size lower,
+    # so on the page it landed in the row *beneath* its base -- every base on
+    # one line and "1 2 3" on the next -- even though the drag read correctly.
+    page = process(capture_page(EQUATION, 1))
+    page_text = page.rendered.text
+
+    return [
+        ("whole page: integrity holds", page.integrity_ok),
+        ("whole page: each subscript stays on its base's row",
+         all(b in page_text for b in bases)),
+        ("integrity holds", r.integrity_ok),
+        ("every base keeps its own subscript", all(p >= 0 for p in positions)),
+        ("and they run in the document's order",
+         all(p >= 0 for p in positions) and positions == sorted(positions)),
+        # A script is not a word of its own. Read as one, "x" and its subscript
+        # arrive as "x 1" -- two tokens where the document has one.
+        ("nothing separates a base from its script",
+         not re.search(r"x[ \t]+[\dn]\b", text)),
+        # A subscript is smaller and off the baseline, so left to itself it read
+        # as a change of typeface and ended the paragraph. One line of the
+        # document must arrive as one line.
+        ("the formula arrives as one line", "\n" not in text.strip()),
+        ("no tab stop is invented between adjacent glyphs", "\t" not in text),
+        # 0.16pt of overlap with the "......" before it was enough for a lone
+        # Symbol-font glyph to be read as a bullet opening a list.
+        ("a multiplication sign is not read as a bullet", "<li" not in html),
+        ("each subscript is rendered as one",
+         html.count("vertical-align:sub") == 4),
+        ("and the root's index stays a superscript",
+         html.count("vertical-align:super") == 1),
+        # The four multiplication signs are Symbol-font private-use glyphs.
+        # Symbol's encoding is published, so U+F0B4 is not "something like a
+        # multiplication sign" -- it is one, and it arrives as one.
+        ("the multiplication signs arrive as real characters",
+         text.count("×") == 4),
+        ("no private-use codepoint reaches the destination",
+         not unrenderable(text)),
+        ("so nothing is reported as unrenderable", not r.warnings),
+    ]
+
+
+def case_degradation():
+    """Missing or mismatched evidence must degrade, never corrupt."""
+    checks = []
+    r = process(Capture(text="hello there", app_name="Slack", layers=["accessibility"]))
+    checks.append(("no source file yields plain text", r.rendered.text == "hello there"))
+
+    r = process(
+        Capture(
+            text="THIS STRING IS NOT IN THE DOCUMENT AT ALL xyzzy",
+            document=COVER,
+            app_name="Preview",
+        )
+    )
+    checks.append(
+        ("absent selection is not fabricated", r.rendered.text.startswith("THIS STRING"))
+    )
+
+    r = process(Capture(text="", app_name="Preview"))
+    checks.append(("empty selection yields nothing", not r.rendered.text.strip()))
+    return checks
+
+
+def case_corpus():
+    """The invariant, across whatever happens to be on this machine."""
+    random.seed(7)
+    files = sorted(glob.glob(str(DOWNLOADS / "*.pdf")))
+    random.shuffle(files)
+    checked = failures = errors = glyphs = slow = 0
+    indents = pixel_indents = centred = 0
+    for path in files[:30]:
+        try:
+            doc = fitz.open(path)
+        except Exception:
+            continue
+        for pageno in range(min(doc.page_count, 2)):
+            try:
+                index = PageIndex(order_variants(doc, pageno)[0])
+                if len(index.raw) < 120:
+                    continue
+                cap = Capture(
+                    text=index.raw,
+                    document=Path(path),
+                    app_name="Preview",
+                    layers=["document", "accessibility"],
+                )
+                result = process(cap)
+                checked += 1
+                if not result.integrity_ok:
+                    failures += 1
+                # A symbol-font glyph used as content cannot be substituted
+                # without changing what the document says, so it survives -- but
+                # never as a list marker, and never unreported (SR-2).
+                marker = any(
+                    unrenderable(re.sub(r"<[^>]+>", "", item)[:1])
+                    for item in re.findall(
+                        r"<li[^>]*>(.*?)</li>", result.rendered.html, re.S
+                    )
+                )
+                carried = unrenderable(result.rendered.text)
+                told = any("symbol font" in w for w in result.warnings)
+                if marker or (carried and not told):
+                    glyphs += 1
+                if result.elapsed >= 1.0:
+                    slow += 1
+                # Geometry is measured in points, and an indent written as `px`
+                # lands a quarter short of where the document put it. Counted,
+                # not merely asserted absent: over "whatever is on this machine"
+                # a check for a bad unit proves nothing until the corpus is
+                # known to contain indents at all.
+                indents += len(re.findall(r"margin-left:", result.rendered.html))
+                pixel_indents += len(
+                    re.findall(r"margin-left:[\d.]+px", result.rendered.html)
+                )
+                # Centred *text*, specifically. Counting every
+                # `text-align:center` counted the wrapper around a centred
+                # image too, which `_alignment` has nothing to do with -- so
+                # the check stayed green with alignment switched off entirely
+                # and proved nothing about the mechanism it names.
+                centred += sum(
+                    "<img" not in body
+                    for body in re.findall(
+                        r"<p[^>]*text-align:center[^>]*>(.*?)</p>",
+                        result.rendered.html,
+                        re.S,
+                    )
+                )
+            except Exception:
+                errors += 1
+    return [
+        (f"{checked} pages keep content integrity", failures == 0),
+        (f"{checked} pages process without error", errors == 0),
+        (f"{checked} pages keep symbol glyphs out of markup and report them",
+         glyphs == 0),
+        (f"{checked} pages stay under a second", slow == 0),
+        # The count trails the name so the name itself stays a stable prefix for
+        # tests/mutation.py to match on, and so a corpus that contains none of
+        # the case says so out loud rather than passing quietly.
+        (f"indents are stated in points, not pixels ({indents} seen)",
+         pixel_indents == 0),
+        (f"centred lines are found across the corpus ({centred} seen)",
+         centred > 0),
+    ]
+
+
+INVOICE = DOWNLOADS / "Invoice-GE9G1D4Z-0015.pdf"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def _broken_map_fixture() -> Path | None:
+    """The invoice with its embedded fonts' own cmaps repaired.
+
+    The PDF's ToUnicode map still says U+0000 for the dashes and the plus, so
+    extraction still reports them unknown -- but the font file now states what
+    each glyph is, which is exactly the situation `glyphs.Resolver` rung 1
+    exists for. Derived once from the Downloads invoice and kept.
+    """
+    path = FIXTURES / "broken_map_invoice.pdf"
+    if path.exists():
+        return path
+    if not INVOICE.exists():
+        return None
+    import io
+
+    from fontTools.ttLib import TTFont
+
+    doc = fitz.open(str(INVOICE))
+    for xref, *_ in doc.get_page_fonts(0):
+        buf = doc.extract_font(xref)[3]
+        if not buf:
+            continue
+        tt = TTFont(io.BytesIO(buf), fontNumber=0)
+        for table in tt["cmap"].tables:
+            if table.isUnicode():
+                for code, gid in ((0x2D, 1374), (0x2013, 1375), (0x2B, 1441)):
+                    table.cmap[code] = tt.getGlyphName(gid)
+        out = io.BytesIO()
+        tt.save(out)
+        data = out.getvalue()
+        # The descendant font's descriptor holds the font file stream.
+        desc = doc.xref_get_key(xref, "DescendantFonts")[1]
+        desc_xref = int(desc.strip("[] ").split()[0])
+        fd = int(doc.xref_get_key(desc_xref, "FontDescriptor")[1].split()[0])
+        ff = int(doc.xref_get_key(fd, "FontFile2")[1].split()[0])
+        doc.update_stream(ff, data)
+        doc.xref_set_key(ff, "Length1", str(len(data)))
+    FIXTURES.mkdir(exist_ok=True)
+    doc.save(str(path))
+    return path
+
+
+def case_unknown_glyphs():
+    """Characters the file's ToUnicode map lost (Stripe writes U+0000)."""
+    from switch import glyphs, infer
+    from switch.config import SETTINGS
+
+    if not INVOICE.exists() and not (FIXTURES / "broken_map_invoice.pdf").exists():
+        return [("invoice present", True)]
+    checks = []
+
+    # Rung 1: the embedded font's own tables, no model anywhere near it.
+    fixture = _broken_map_fixture()
+    if fixture is not None:
+        cap = capture_page(fixture, 0)
+        checks.append(
+            ("extraction still reports the characters unknown",
+             cap.text.count("�") >= 7)
+        )
+        r = process(cap)  # inference off: rung 1 must carry it alone
+        text = r.rendered.text
+        checks += [
+            ("integrity holds", r.integrity_ok),
+            ("the hyphen is recovered from the font's own tables",
+             "831-425-9504" in text),
+            ("the en dash likewise", "Jun 11–Jul 11" in text),
+            ("no replacement character reaches the destination",
+             "�" not in text),
+            ("no model was needed", r.inference_calls == 0
+             and "glyph-recovery" in r.layers
+             and "glyph-inference" not in r.layers),
+        ]
+
+    # An inkless advancing glyph is a space: Cambridge papers write their word
+    # gaps as a glyph whose ToUnicode entry says U+0000.
+    exam = DOWNLOADS / "0620_s17_qp_41.pdf"
+    if exam.exists():
+        cap = capture_page(exam, 1)
+        checks.append(
+            ("exam paper: extraction reports the gaps unknown",
+             cap.text.count("�") + cap.text.count("\x00") >= 10)
+        )
+        r = process(cap)
+        text = r.rendered.text
+        checks += [
+            ("exam paper: inkless advancing glyphs become spaces",
+             "Define the terms" in text),
+            ("exam paper: none is left as a placeholder",
+             "�" not in text and "\x00" not in text),
+        ]
+
+    if not INVOICE.exists():
+        return checks
+
+    # Rung 2, offline: the model is a stub, the loop around it is real.
+    saved_propose = glyphs.propose_character
+    saved_adjudicate = infer.adjudicate
+    saved_cache = glyphs.CACHE_PATH
+    saved_key = SETTINGS.api_key
+    try:
+        glyphs.CACHE_PATH = Path("/tmp/switch-test-glyphs.json")
+        glyphs.CACHE_PATH.unlink(missing_ok=True)
+        SETTINGS.api_key = SETTINGS.api_key or "offline-stub"
+        infer.adjudicate = lambda *a, **k: None  # keep the tests off the network
+
+        # The model answers the plain ASCII form, as instructed. For the en
+        # dash that answer fails the width gates, and the family fallback must
+        # land on the member the glyph measures as.
+        glyphs.propose_character = lambda png, settings=None: "-"
+        r = process(capture_page(INVOICE, 0), allow_inference=True)
+        text = r.rendered.text
+        checks += [
+            ("model rung: integrity holds", r.integrity_ok),
+            ("model rung: the hyphens arrive as hyphens", "831-425-9504" in text),
+            ("model rung: a look-alike answer lands on the member the glyph "
+             "measures as", "Jun 11–Jul 11" in text),
+            ("model rung: recovery is disclosed and names the model",
+             any("identified by AI" in w for w in r.warnings)),
+            ("model rung: a proposal outside the family stays rejected",
+             text.count("�") == 1),  # the plus: "-" is no bar the plus can be
+        ]
+
+        # A partial selection crossing recovered characters (a whole page
+        # cannot see a boundary failure).
+        glyphs.CACHE_PATH.unlink(missing_ok=True)
+        cap = capture_between(INVOICE, 0, "United States", "hi@cursor.com")
+        if cap is not None:
+            r = process(cap, allow_inference=True)
+            checks.append(
+                ("model rung: a partial selection recovers its characters too",
+                 "831-425-9504" in r.rendered.text)
+            )
+
+        # A wrong answer must be rejected, not shipped (SR-1).
+        glyphs.CACHE_PATH.unlink(missing_ok=True)
+        glyphs.propose_character = lambda png, settings=None: "="
+        r = process(capture_page(INVOICE, 0), allow_inference=True)
+        checks += [
+            ("a wrong answer is rejected, not shipped",
+             r.rendered.text.count("�") == 7),
+            ("and the failure is reported",
+             any("no recoverable identity" in w for w in r.warnings)),
+        ]
+
+        # Inference off: unknowns survive, and the possibility is named.
+        r = process(capture_page(INVOICE, 0))
+        checks.append(
+            ("without inference the loss is stated with the remedy",
+             any("--allow-inference" in w for w in r.warnings))
+        )
+    finally:
+        glyphs.propose_character = saved_propose
+        infer.adjudicate = saved_adjudicate
+        glyphs.CACHE_PATH = saved_cache
+        SETTINGS.api_key = saved_key
+    return checks
+
+
+def case_stop_geometry():
+    """A tab stop's position is geometry: pieces land at the document's own
+    stops, not wherever the destination's default tabs put them."""
+    if not INVOICE.exists():
+        return [("invoice present", True)]
+    r = process(capture_page(INVOICE, 0))
+    html = r.rendered.html
+
+    def row_of(needle: str) -> str:
+        i = html.find(needle)
+        if i < 0:
+            return ""
+        return html[html.rfind("<tr", 0, i): html.find("</tr>", i) + 5]
+
+    def table_of(needle: str) -> str:
+        i = html.find(needle)
+        if i < 0:
+            return ""
+        return html[html.rfind("<table", 0, i): html.find("</table>", i) + 8]
+
+    qty = row_of(">Qty<")
+    lead = re.match(r'<tr><td[^>]*style="width:([\d.]+)%', qty)
+    address = row_of("2261 Market Street")
+    first_width = re.search(r'width:([\d.]+)%', address)
+    return [
+        ("integrity holds", r.integrity_ok),
+        # Qty sits about 72% of the way across the source page; a leading
+        # empty cell is what carries that offset to the destination.
+        ("Qty is set at the document's own stop",
+         bool(lead) and 60 <= float(lead.group(1)) <= 80),
+        ("the address columns share the document's boundary",
+         bool(first_width) and 30 <= float(first_width.group(1)) <= 50),
+        # A literal tab advances to the destination's default stops, which is
+        # the bug this mechanism exists to remove.
+        ("no literal tab survives inside a stop row",
+         qty != "" and "white-space:pre" not in qty
+         and "white-space:pre" not in address),
+        ("consecutive stop rows share one table",
+         "STE 86466" in table_of("2261 Market Street")),
+        ("the plain text still reads across the stops",
+         "Date due\tJune 11, 2026" in r.rendered.text),
+    ]
+
+
+ITINERARY = DOWNLOADS / "Itinerary2.pdf"
+
+
+def _outermost_at(html: str, needle: str, tag: str = "table") -> int | None:
+    """Start offset of the outermost <tag> enclosing `needle`, if any."""
+    target = html.find(needle)
+    if target < 0:
+        return None
+    stack: list[int] = []
+    for m in re.finditer(rf"<{tag}\b|</{tag}>", html):
+        if m.start() >= target:
+            break
+        if m.group().startswith(f"<{tag}"):
+            stack.append(m.start())
+        elif stack:
+            stack.pop()
+    return stack[0] if stack else None
+
+
+def case_drawn_boxes():
+    """Drawn enclosures are containers: content stays inside, borders travel.
+
+    Read without the boxes, the itinerary's fare table merged row-wise into
+    the GST panel beside it -- "Arrival User Development Fee  ₹708  Private
+    Limited" -- and the borders the document draws never arrived at all.
+    """
+    if not ITINERARY.exists():
+        return [("itinerary present", True)]
+    r = process(capture_page(ITINERARY, 1))
+    html, text = r.rendered.html, r.rendered.text
+    lines = text.split("\n")
+    order = [
+        text.find(n)
+        for n in ("AirFare Charge", "Total fare", "GST Details", "Contact Details")
+    ]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("all four boxes arrive with their borders",
+         html.count("border:1px solid") == 4),
+        # Beside each other: one outer table holds both. In one piece: a box's
+        # whole document shares one cell of it -- which the old cross-merged
+        # stop rows cannot fake, since they spread the box over many rows.
+        ("boxes beside each other stay beside each other",
+         _outermost_at(html, "Flight summary") is not None
+         and _outermost_at(html, "Flight summary")
+         == _outermost_at(html, "GST Details")
+         and _outermost_at(html, "Flight summary", "td") is not None
+         and _outermost_at(html, "Flight summary", "td")
+         == _outermost_at(html, "Total fare", "td")),
+        ("content of different boxes never shares a line",
+         not any("₹708" in l and "Private" in l for l in lines)
+         and not any("Fuel Charge" in l and "mail" in l for l in lines)),
+        ("a box reads as its own document, top to bottom",
+         all(a < b for a, b in zip(order, order[1:]))),
+        ("a fare and its label stay one row", "Fuel Charge\t₹5,600" in text),
+        ("the box border survives conflict resolution (separate model)",
+         "border-collapse:separate" in html),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+PROGRAMME = DOWNLOADS / "ILTM Asia Pacific 2026 VIP MEDIA PROGRAMME Final  (1).pdf"
+
+
+def case_merged_row_dividers():
+    """A column divider interrupted by merged rows is still one divider.
+
+    Word omits the time/content divider through the full-width day-header
+    rows, so it arrives as three collinear segments. Requiring one unbroken
+    segment lost the columns, killed the lattice, and rebuilt every wrapped
+    line of the dinner cell as a bordered row of its own.
+    """
+    if not PROGRAMME.exists():
+        return [("programme present", True)]
+    r = process(capture_page(PROGRAMME, 0))
+    html, text = r.rendered.html, r.rendered.text
+    return [
+        ("integrity holds", r.integrity_ok),
+        # An image carries no characters, so carrying it is free fidelity --
+        # and the one thing everyone notices missing.
+        ("the logo travels with the page",
+         html.count("data:image/png;base64,") == 1),
+        ("a picture adds nothing to the text", "data:" not in text),
+        ("the day's schedule is one table, not fragments", r.tables == 1),
+        ("no cell fragment becomes a row of its own",
+         not any(l.startswith("\t") for l in text.split("\n"))),
+        ("a cell keeps its whole document",
+         _outermost_at(html, "immersive evening", "td") is not None
+         and _outermost_at(html, "immersive evening", "td")
+         == _outermost_at(html, "Transfer pick-up", "td")),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+TRANSCRIPT = DOWNLOADS / "All_transcripts_up_to_2024.pdf"
+SIDE_BY_SIDE_GRIDS = DOWNLOADS / "0478_w21_qp_22.pdf"
+
+
+def case_grid_under_a_rule():
+    """A grid drawn inside a wider rule's extent is a grid, not underlines.
+
+    Reported 2026-08-06: a progress report's ten-row subject table pasted as
+    ten paragraphs with a horizontal line between each, and its header split
+    across a borderless two-cell row. Three separate mechanisms had to hold:
+
+    * The section rule above the table is 45pt wider than the table and was
+      met first, so every one of the table's twelve row boundaries was
+      discarded as "an underline inside the lattice".
+    * Word draws each cell's border separately, and a thin filled rect arrives
+      as its two long edges a point apart; merging position and extent in one
+      chained pass let the second edge reach back across the break at each
+      column divider. On the exam paper below that fused three side-by-side
+      tables' row boundaries into one rule spanning all three, and the outer
+      two then lost the boundary and merged two of their rows.
+    * MuPDF merges characters sharing a baseline and a style into one span
+      across the cell edge, so "S.No Subject Name" arrived as one run whose
+      midpoint sits in the second column.
+
+    And the corners of the student-details box -- 2pt square fills where its
+    borders meet -- were being offered as bullets, so the paste opened with a
+    list the document does not have.
+    """
+    if not TRANSCRIPT.exists():
+        return [("transcript present", True)]
+    # The drag that was reported: the table and nothing else.
+    r = process(capture_between(TRANSCRIPT, 0, "S.No", "10 Computer Science A*"))
+    html, text = r.rendered.html, r.rendered.text
+    whole = process(capture_page(TRANSCRIPT, 0))
+    part = process(
+        capture_between(
+            TRANSCRIPT, 0, "3 English Literature", "7 International Mathematics A*"
+        )
+    )
+    checks = [
+        ("integrity holds", r.integrity_ok),
+        ("the subject table is one table", r.tables == 1),
+        # Eleven boundaries drawn, eleven rows: the count is the whole point,
+        # because losing them to the rule above lost every row at once.
+        ("all eleven rows survive", len(rows_of(html)) == 11),
+        ("every row is three cells", all(len(c) == 3 for c in rows_of(html))),
+        ("a row is three cells, not one paragraph",
+         "1\tEnglish Language\tA*" in text and "10\tComputer Science\tA*" in text),
+        # The divider is drawn between them; one run is not two cells.
+        ("the header splits at the drawn divider",
+         "Subject Name" not in re.sub(r"<[^>]+>", "", cell_body(html, "S.No"))),
+        ("Subject Name is its own cell",
+         _outermost_at(html, "Subject Name", "td")
+         != _outermost_at(html, "S.No", "td")),
+        # The lattice owns its rules, so none of them can also be a separator.
+        ("no row boundary escapes as a divider", "<hr" not in html),
+        ("a box corner is not a bullet",
+         "<li" not in whole.rendered.html and "•" not in whole.rendered.text),
+        ("the whole page keeps the table too", whole.tables == 1),
+        # Boundary cover, not lattice cover: a drag of five rows carries no
+        # rule wider than itself, so the unruled path recovers the same grid
+        # and no mutation of the grouping reddens this. It is here because a
+        # whole page cannot fail at a boundary and this can.
+        ("a partial drag inside the table is still a table",
+         part is not None and part.tables == 1 and len(rows_of(part.rendered.html)) == 5),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+    if not SIDE_BY_SIDE_GRIDS.exists():
+        return checks + [("side-by-side grids present", True)]
+    g = process(capture_page(SIDE_BY_SIDE_GRIDS, 1))
+    gtext = g.rendered.html
+    return checks + [
+        ("three grids side by side are three tables", g.tables == 3),
+        # C4/C5 and F4/F5 are the rows either side of the boundary that the
+        # fused rule swallowed. They are separate rows or they are not.
+        ("a boundary shared across grids stays each grid's own",
+         "C4" in gtext and "C5" in gtext
+         and _outermost_at(gtext, "C4", "tr") != _outermost_at(gtext, "C5", "tr")
+         and _outermost_at(gtext, "F4", "tr") != _outermost_at(gtext, "F5", "tr")),
+        ("integrity holds across the grids", g.integrity_ok),
+    ]
+
+
+ARRIVAL_CARD = DOWNLOADS / "SGArrivalCard_280620261626.pdf"
+
+
+def case_measured_typography():
+    """Spacing and weight are read off the page, not assumed.
+
+    Reported 2026-08-06: an arrival card pasted as one grey slab. Everything
+    that makes it readable is typography the code was supplying a constant for
+    instead of measuring:
+
+    * The card separates its groups with a blank line -- 19pt where its usual
+      gap is 4 -- and every block was emitted with the same fixed margin, so
+      all of them vanished at once.
+    * Its answers are set in Roboto-Medium against Roboto-Regular labels. No
+      descriptor bit is set and the name does not say bold, so every value
+      arrived as light as its own label.
+    * Line spacing was never stated at all, so a paragraph set open arrives at
+      whatever the destination defaults to.
+    """
+    if not ARRIVAL_CARD.exists():
+        return [("arrival card present", False)]
+    r = process(capture_page(ARRIVAL_CARD, 1))
+    html, text = r.rendered.html, r.rendered.text
+    # Either side: the space above a table is carried by the paragraph before
+    # it, because a container's own margin does not survive the paste.
+    gaps = [float(g) for g in re.findall(r"margin-(?:top|bottom):([\d.]+)pt", html)]
+
+    def bold_body(needle: str) -> bool:
+        """Whether the block holding `needle` is emphasised."""
+        at = html.find(needle)
+        return at > 0 and "<b>" in html[max(0, at - 220):at]
+
+    return [
+        ("integrity holds", r.integrity_ok),
+        # Four measured breaks in the source: two group gaps, Trip Information,
+        # Others. Counted, so "some spacing appeared" cannot pass for it.
+        (f"the document's own breaks travel ({len(gaps)} seen)", len(gaps) >= 4),
+        ("a break is the gap the document leaves, not a constant",
+         any(13.0 <= g <= 21.0 for g in gaps)),
+        ("the section break is wider than a group break",
+         bool(gaps) and max(gaps) > min(gaps) + 3),
+        # Docs pushes a container's margin down onto the paragraph in every one
+        # of its cells, so 15pt above a two-row group arrived as 15pt above
+        # each row and spread the whole form out.
+        ("no measured space is put on a container",
+         not re.search(r"<(?:table|ul|ol)[^>]*margin-(?:top|bottom):[\d.]+pt", html)),
+        # Emphasis is relative: Medium against Regular is this page's bold.
+        ("a value set in the heavier face of its own family is bold",
+         bold_body("JANE HARPER") and bold_body("COUNTRY, STATE, CITY")),
+        ("its label, set in the family's text weight, is not",
+         not bold_body("Full Name (In Passport)")),
+        ("nothing is invented: the card is not a table", r.tables == 0),
+        ("every field still arrives", "JANE@EXAMPLE.COM" in text
+         and "THE EXAMPLE HOTEL" in text),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+REMITTANCE = DOWNLOADS / "62339480208136532863.pdf"
+
+
+def case_unreported_neighbours():
+    """An inexact match must not sweep in the column beside the selection.
+
+    Reported 2026-08-07. A drag over the remittance stub's amounts panel came
+    back with "Customer Name: ABSECON CITY PUBLIC SCHOOL DISTRICT" and "and PO
+    Number: 26-00025" wedged into the middle of it -- two lines from the block
+    on the *other side* of the page, which the drag never touched.
+
+    The stub is two columns, so the file reads straight across both and the
+    exact rungs cannot match Preview's column-only report. The approximate rung
+    then answers with a contiguous *range*, and everything the page stores
+    between the first and last selected character comes along. It took 287
+    characters where Preview reported 223, and 287 - 223 = 64 is exactly the
+    folded length of those two lines.
+
+    It was also the cause of the second symptom: with a left column present the
+    grid reserved 64% of the width for it, the amounts column fell to 18%, and
+    "$ ________________________" no longer fitted on one line.
+    """
+    if not REMITTANCE.exists():
+        return [("remittance stub present", False)]
+    # The right-hand panel alone, in Preview's own reading order -- which is not
+    # an order the file uses, so no exact rung can match it.
+    selection = "\n".join([
+        "Customer Number :\t423667\tUSD",
+        "Invoice Number :\t208136532863",
+        "Invoice Date :\t03-NOV-2025",
+        "Due Date :\t03-DEC-2025",
+        "Taxes :\t$\t0.00",
+        "Shipping/Handling :\t$\t0.00",
+        "Invoice Amount :\t$\t65.52",
+        "      Less payments :\t$\t0.00",
+        "      Balance DUE:\t$\t65.52",
+        "Remittance Amount :\t$ ________________________",
+    ])
+    r = process(Capture(
+        text=selection, document=REMITTANCE, app_name="Preview",
+        layers=["document", "accessibility"],
+    ))
+    html, text = r.rendered.html, r.rendered.text
+    # The cell that actually holds the rule, not every width on its row: with
+    # the bug in place that row also carries a 64% empty spacer for the column
+    # the drag never touched, and taking the widest passed against it.
+    amount = cell_holding(html, "________") or ""
+    width = re.search(r"width:([\d.]+)%", amount)
+    return [
+        ("integrity holds", r.integrity_ok),
+        # Named, not counted: a length check passes on the wrong two lines.
+        ("the block the drag never touched does not travel",
+         "ABSECON" not in text and "PO Number" not in text),
+        ("everything the drag did touch still does",
+         all(t in text for t in ("423667", "208136532863", "03-DEC-2025",
+                                 "Balance DUE", "65.52"))),
+        # The file and the application now agree, so there is nothing left to
+        # warn about. This warning naming a difference *is* the symptom.
+        ("no boundary difference is left to report",
+         not any("boundaries differ" in w for w in r.warnings)),
+        # The rule's own cell had 18.3% before, and below about 30% it wraps.
+        ("the amounts keep a column they fit in",
+         bool(width) and float(width.group(1)) >= 35.0),
+        ("the entry at the right stop is held to one line",
+         "white-space:nowrap" in amount),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+def case_stop_rows_do_not_wrap():
+    """A piece set at a right-hand stop was one line, and stays one line.
+
+    Reported 2026-08-07. Every date on the résumé arrived broken over two lines
+    -- "Houston, / TX", "May 2026 – / Present" -- and the extra lines were also
+    the whole of the "spacing is not the same as the source" complaint.
+
+    The columns are percentages of whatever width the destination gives the
+    table, but the type does not shrink with them: a page set 612pt wide,
+    pasted into a body two thirds of that, has every column a third too narrow
+    at full type size. Under `table-layout:fixed` that width is a ceiling, so
+    the line broke. The document's own priority is the opposite -- it put the
+    entry on one line and let the running text beside it wrap.
+    """
+    path = newest_resume("Rice University")
+    if path is None:
+        return [("resume present", False)]
+    r = process(capture_page(path, 0))
+    html = r.rendered.html
+
+    # `cell_holding` looks inside table cells only: "Houston, TX" also appears
+    # in the contact line at the top of the page, and a plain `find` matched
+    # that one instead, so the check passed against the broken code.
+    entry = cell_holding(html, "Houston, TX") or ""
+    beside = cell_holding(html, "Rice University") or ""
+    width = re.search(r"width:([\d.]+)%", entry)
+
+    # One right-hand stop, used once per entry. The résumé's dates all end at
+    # 578.9 and begin at seven different places, purely because they are seven
+    # different lengths -- so reading each piece's *left* edge as its stop
+    # invented seven columns for one. A browser hid it, since right alignment
+    # inside a full-width table lands on the margin whatever the column is;
+    # Google Docs places the text by the column it was handed, and did not.
+    grids = [
+        tuple(re.findall(r"width:([\d.]+)%", table)[1:])
+        for table in re.findall(r"<table[^>]*>.*?</table>", html, re.S)
+    ]
+    grids = [g for g in grids if g]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the right-set entry is found in a cell of its own", bool(entry)),
+        ("it is held to one line", "white-space:nowrap" in entry),
+        ("it is still set against the right margin",
+         "text-align:right" in entry),
+        # The running text beside it is what absorbs a narrower destination.
+        ("the text it sits beside is still free to wrap",
+         bool(beside) and "white-space:nowrap" not in beside),
+        # Under a fixed layout the declared width is a ceiling and no amount of
+        # nowrap can win it back, so the table has to be able to give.
+        ("the stop gives way before the line does",
+         "table-layout:fixed" not in html),
+        # And the stop still has to be the document's. An equal split would put
+        # this column near 50%; the résumé sets it about a tenth of the way in.
+        ("the width is still the document's own stop, not a share",
+         bool(width) and float(width.group(1)) < 25.0),
+        # Six entries under six headings, so six tables. They are one stop.
+        (f"every stop table declares the same columns ({len(grids)} of them)",
+         len(grids) >= 5 and len({tuple(sorted(set(g))) for g in grids}) == 1),
+        # A stop is where content *opens*. Snapping a piece to the nearest
+        # boundary let one land on the right margin itself, which gave it a
+        # column of zero width and its whole row to the text beside it.
+        ("no entry is given a column of no width",
+         all(float(w) > 1.0 for g in grids for w in g)),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+
+def _drag_capture(path: Path, pageno: int, start, end, reported: str,
+                  scale: float = 1.5, origin=(400.0, 60.0)):
+    """A capture made with the mouse, from two points in the page's own space.
+
+    The daemon sees a drag in screen points and the page's rectangle on screen;
+    both are manufactured here from a chosen zoom and window position, so the
+    whole mapping is exercised — screen point, frame, page, caret — with only
+    the accessibility read itself standing in. That read cannot be driven from
+    a test: it needs Preview open and a human hand on the trackpad.
+    """
+    import fitz
+    from switch.geometry import Drag
+
+    doc = fitz.open(str(path))  # held: a Page whose document is collected dies
+    rect = doc[pageno].rect
+    ox, oy = origin
+    frames = {}
+    for n in range(pageno + 1):
+        frames[n] = (ox, oy + n * rect.height * scale,
+                     rect.width * scale, rect.height * scale)
+
+    def screen(point):
+        return (ox + point[0] * scale,
+                oy + pageno * rect.height * scale + point[1] * scale)
+
+    return Capture(
+        text=reported, document=path, app_name="Preview",
+        layers=["document", "accessibility"],
+        drag=Drag(start=screen(start), end=screen(end),
+                  at=time.monotonic(), frames=frames),
+    )
+
+
+def case_drag_geometry():
+    """The selection is measured, not searched for.
+
+    The historical design error is asking Preview *what* was selected. It
+    answers with a string in its own reading order, missing the glyphs it could
+    not order, and everything downstream exists to find that string back in the
+    file. A drag is two points, and a page's rectangle on screen is one
+    attribute read, so the region can be measured instead — after which nothing
+    is compared at all and no rung of the matching ladder is reached.
+
+    Checked here against the two ways it can go wrong rather than only the way
+    it should work: a drag confined to one column must not drag the other one
+    in, and a drag down the middle of a paragraph must not clip the lines it
+    crosses to its own width — a selection is caret to caret in reading order,
+    never a rectangle.
+    """
+    if not REMITTANCE.exists():
+        return [("remittance stub present", False)]
+    checks = []
+
+    # The amounts panel, dragged on its own. The payee block sits at the same
+    # heights on the far side of the page and must not travel.
+    cap = _drag_capture(
+        REMITTANCE, 0, (375, 572), (560, 682),
+        reported="Customer Number : 423667 USD Invoice Number : 208136532863",
+    )
+    r = process(cap)
+    text = r.rendered.text
+    checks += [
+        ("the drag locates the selection with no matching at all",
+         "drag-geometry" in r.layers),
+        ("no rung of the text ladder is reached",
+         not any(x in r.layers for x in
+                 ("approximate-span", "content-recovery"))),
+        # Preview reported two lines; the drag covered eleven. The file is the
+        # authority, so all eleven arrive.
+        ("everything under the pointer arrives, not only what Preview named",
+         all(t in text for t in ("03-DEC-2025", "Balance DUE", "Remittance"))),
+        ("the column the pointer never entered stays behind",
+         "ABSECON" not in text and "PO Number" not in text),
+        ("integrity holds", r.integrity_ok),
+        ("the capture stays fast", r.elapsed < 1.0),
+    ]
+
+    # A drag down the middle of a block of prose. Its two ends are mid-line, so
+    # the lines between them must arrive whole — the danger of having geometry
+    # is treating the selection as the box the pointer swept.
+    path = newest_resume("Rice University")
+    if path is None:
+        return checks + [("resume present", False)]
+    doc = fitz.open(str(path))
+    # A genuinely wrapped paragraph: three lines or more, and wide. "Taller
+    # than one line" is not that — it matched the name at the top of the page,
+    # a single 24pt line, and the check then proved nothing.
+    body = [
+        b for b in doc[0].get_text("blocks")
+        if b[4].strip().count("\n") >= 2 and b[2] - b[0] > 300
+    ][:1]
+    if not body:
+        return checks + [("a wrapped paragraph exists", False)]
+    x0, y0, x1, y1, content = body[0][:5]
+    mid = (x0 + x1) / 2.0
+    # From just before the block's first character to half way along its last
+    # line. The drag's own horizontal band is therefore narrower than the lines
+    # it crosses, which is the whole point of the check below — and everything
+    # `reported` names is genuinely inside it, so the staleness guard has no
+    # reason to fire.
+    r2 = process(_drag_capture(
+        path, 0, (x0 - 2, y0 + 3), (mid, y1 - 3),
+        reported=content.strip()[:120]))
+    got = r2.rendered.text
+    # The interior line of the block, whole. Taken from the source itself so
+    # this cannot pass by matching something the test made up.
+    interior = [ln for ln in content.strip().splitlines()[1:-1] if len(ln) > 25]
+    checks += [
+        ("a drag through prose also goes by geometry",
+         "drag-geometry" in r2.layers),
+        ("the lines it crosses arrive whole, not clipped to its width",
+         bool(interior) and all(
+             ln.strip()[:40] in got.replace("\n", " ") for ln in interior[:2])),
+        ("integrity holds for a partial drag", r2.integrity_ok),
+    ]
+
+    # A drag the user made a minute ago somewhere else must not be believed.
+    stale = _drag_capture(
+        REMITTANCE, 0, (20, 680), (300, 715),
+        reported="Customer Number : 423667 USD Invoice Number : 208136532863",
+    )
+    r3 = process(stale)
+    checks.append((
+        "a drag that names a region the application never saw is rejected",
+        "drag-geometry" not in r3.layers,
+    ))
+    return checks
+
+
+def case_divider_through_a_space():
+    """A rule between two cells passes through the space, not between glyphs.
+
+    Reported 2026-08-07: a handover table pasted into Sheets with its "S No."
+    column empty and every serial number glued to the task beside it -- "1 Fleet
+    Intelligence Chatbot Testing" in one cell -- so every column after it sat
+    one place out of step.
+
+    `split_at_dividers` exists for exactly this and could almost never fire.
+    It looked for the divider in the white *between* two character boxes, and
+    MuPDF's character boxes tile: each ends precisely where the next begins, so
+    there is no white between them to find. The white between two cells is the
+    space character's own box. Here "1" ends at 87.0, "F" starts at 93.0, the
+    space owns 87.0-93.0 and the drawn divider is at 90.0 -- inside a character,
+    which the old test read as a strike-through.
+
+    Built rather than shipped as a fixture, so the geometry the case turns on is
+    stated in the test instead of hidden in a binary.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_divider_case.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=792, height=400)
+    cols = [40, 90, 240, 470, 640, 740]
+    rows = [40, 62, 84, 106]
+    for x in cols:
+        page.draw_line((x, rows[0]), (x, rows[-1]), width=0.6)
+    for y in rows:
+        page.draw_line((cols[0], y), (cols[-1], y), width=0.6)
+    for i, text in enumerate(["S No.", "Task", "Subtask", "Notes", "Handover"]):
+        page.insert_text((cols[i] + 3, rows[0] + 15), text, fontsize=9)
+    data = [
+        ("1", "Fleet Intelligence Chatbot Testing", "Deploying the bot", "",
+         "Not needed"),
+        ("2", "Voice Analytics Dashboard", "Storing call data",
+         "Fetched from the API", "Given to Priyansh"),
+    ]
+    for r, row in enumerate(data):
+        y = rows[r + 1] + 15
+        # Right-aligned against the divider, which is what puts the number and
+        # the text into one span in the first place.
+        width = fitz.get_text_length(row[0], fontsize=9)
+        page.insert_text((cols[1] - 3 - width, y), row[0], fontsize=9)
+        for i, text in enumerate(row[1:], start=1):
+            if text:
+                page.insert_text((cols[i] + 3, y), text, fontsize=9)
+    doc.save(str(path))
+
+    out = []
+    for profile in ("document", "spreadsheet"):
+        result = process(capture_page(path, 0), profile=profile)
+        rows_out = [
+            line.split("\t") for line in result.rendered.text.splitlines() if line
+        ]
+        body = [r for r in rows_out if r and r[0] in ("1", "2")]
+        out += [
+            (f"[{profile}] integrity holds", result.integrity_ok),
+            (f"[{profile}] the drawn grid is read as a table", result.tables == 1),
+            # The number in its own cell, and nothing of the task with it.
+            (f"[{profile}] the serial number keeps its own column",
+             len(body) == 2 and all(
+                 r[0] in ("1", "2") and r[1].startswith(
+                     ("Fleet", "Voice")) for r in body)),
+            (f"[{profile}] every row has all five columns",
+             bool(rows_out) and all(len(r) == 5 for r in rows_out)),
+            # An empty cell has to hold its place or everything after it shifts.
+            (f"[{profile}] an empty cell still occupies its column",
+             len(body) == 2 and body[0][3] == ""),
+        ]
+    path.unlink(missing_ok=True)
+    return out
+
+
+CASES = [
+    ("divider through a space", case_divider_through_a_space),
+    ("drag geometry", case_drag_geometry),
+    ("unreported neighbours", case_unreported_neighbours),
+    ("stop rows do not wrap", case_stop_rows_do_not_wrap),
+    ("bulleted page", case_bulleted_page),
+    ("grid under a rule", case_grid_under_a_rule),
+    ("measured typography", case_measured_typography),
+    ("side by side blocks", case_side_by_side_blocks),
+    ("page border lattice", case_page_border_lattice),
+    ("spreadsheet profile", case_spreadsheet_profile),
+    ("banded table", case_banded_table),
+    ("cells hold documents", case_table_cells),
+    ("ordered list", case_ordered_list),
+    ("partial boundaries", case_partial_boundaries),
+    ("symbol fonts", case_symbol_font),
+    ("equation scripts", case_equation),
+    ("dark panel", case_dark_panel),
+    ("rotated ruled table", case_rotated_table),
+    ("resume tab stops", case_resume),
+    ("partial selection", case_partial_selection),
+    ("graceful degradation", case_degradation),
+    ("unknown glyphs", case_unknown_glyphs),
+    ("stop geometry", case_stop_geometry),
+    ("drawn boxes", case_drawn_boxes),
+    ("merged row dividers", case_merged_row_dividers),
+    ("corpus invariant", case_corpus),
+]
+
+
+def main() -> int:
+    failed = 0
+    for name, run in CASES:
+        try:
+            checks = run()
+        except Exception as exc:  # a crash is itself a failure
+            print(f"✗ {name}: raised {exc!r}")
+            failed += 1
+            continue
+        bad = [d for d, ok in checks if not ok]
+        mark = "✓" if not bad else "✗"
+        print(f"{mark} {name}  ({len(checks) - len(bad)}/{len(checks)})")
+        for description, ok in checks:
+            if not ok:
+                print(f"    FAILED: {description}")
+        failed += len(bad)
+    print()
+    print("all checks passed" if not failed else f"{failed} check(s) failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+#!/bin/bash
+# Start the capture daemon. Run from a terminal that has been granted
+# Accessibility permission -- the permission attaches to the launching
+# application, not to this script.
+cd "$(dirname "$0")" || exit 1
+exec python3 -m switch "$@"

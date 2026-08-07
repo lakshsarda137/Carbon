@@ -1,0 +1,365 @@
+"""The background process: a global hotkey, and what happens when it fires.
+
+Capture is explicit and user-initiated (NG3, FR-1). Nothing is watched, recorded
+or transmitted until the hotkey is pressed.
+
+The heavy work -- reading the file, recovering structure, optionally asking about
+an ambiguous region -- runs on a worker thread. An event tap that blocks is
+disabled by the system, so the callback does nothing but recognise the keystroke
+and hand it off. Only the pasteboard write returns to the main thread.
+"""
+
+from __future__ import annotations
+
+import argparse
+import queue
+import sys
+import threading
+import time
+from pathlib import Path
+
+import Quartz
+from AppKit import NSSound
+
+from . import capture as capture_mod
+from . import clipboard
+from .capture import capture
+from .config import SETTINGS
+from .pipeline import Result, process
+
+# Virtual key codes. The two hotkeys differ only in the letter, so the
+# modifiers stay in the fingers and the destination is the thing you choose.
+KEY_C = 8   # document
+KEY_S = 1   # spreadsheet
+PROFILE_FOR_KEY = {KEY_C: "document", KEY_S: "spreadsheet"}
+WANTED = Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskShift
+CONSIDERED = (
+    WANTED | Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskControl
+)
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+
+class Log:
+    def __init__(self, path: Path, echo: bool = True):
+        self.path = path
+        self.echo = echo
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.handle = path.open("a", encoding="utf-8")
+        except Exception:
+            self.handle = None
+
+    def __call__(self, message: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')}  {message}"
+        if self.echo:
+            print(line, flush=True)
+        if self.handle:
+            self.handle.write(line + "\n")
+            self.handle.flush()
+
+
+# ---------------------------------------------------------------------------
+# Feedback
+# ---------------------------------------------------------------------------
+
+
+def chime(name: str) -> None:
+    try:
+        sound = NSSound.soundNamed_(name)
+        if sound is not None:
+            sound.play()
+    except Exception:
+        pass
+
+
+def report(log: Log, result: Result) -> None:
+    """State plainly what was captured and what was lost (SR-2, NFR-4)."""
+    r = result.rendered
+    if not r.text.strip():
+        log("  nothing captured")
+        for w in result.warnings:
+            log(f"  ! {w}")
+        return
+
+    pages = ", ".join(str(p + 1) for p in result.pages) or "-"
+    kind = "rich" if r.html else "plain text only"
+    log(
+        f"  {len(r.text)} chars | pages {pages} | {result.tables} table(s) | "
+        f"{kind} | layers: {'+'.join(result.layers) or 'none'} | "
+        f"{result.elapsed * 1000:.0f}ms"
+        + (f" | {result.inference_calls} inference call(s)" if result.inference_calls else "")
+    )
+    for w in result.warnings:
+        log(f"  ! {w}")
+
+
+# ---------------------------------------------------------------------------
+# Modifier handling
+# ---------------------------------------------------------------------------
+
+
+def wait_for_modifiers_clear(timeout: float = 0.8) -> bool:
+    """Wait for the hotkey's own modifiers to be let go.
+
+    A synthetic Cmd+C posted while Option and Shift are still physically down
+    arrives as Cmd+Option+Shift+C, which is not a copy. Only relevant on the
+    fallback path, and bounded so a held key cannot stall the capture.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        flags = Quartz.CGEventSourceFlagsState(
+            Quartz.kCGEventSourceStateCombinedSessionState
+        )
+        if not (flags & (Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskShift)):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# The capture itself
+# ---------------------------------------------------------------------------
+
+
+def run_capture(
+    allow_inference: bool, log: Log, profile: str = "document"
+) -> tuple[Result, list]:
+    """Borrow the pasteboard, capture, reconstruct, and return the result."""
+    saved = clipboard.snapshot()
+    original_synthetic = capture_mod.synthetic_copy
+
+    def guarded_synthetic(timeout: float = 1.5) -> str:
+        wait_for_modifiers_clear()
+        return original_synthetic(timeout)
+
+    capture_mod.synthetic_copy = guarded_synthetic
+    try:
+        cap = capture()
+        log(
+            f"  source: {cap.app_name or 'unknown'}"
+            + (f" -> {cap.document.name}" if cap.document else " (no file)")
+        )
+        return (
+            process(cap, allow_inference=allow_inference, profile=profile),
+            saved,
+        )
+    finally:
+        capture_mod.synthetic_copy = original_synthetic
+
+
+def publish(result: Result, saved: list, log: Log) -> None:
+    """Write every representation, on the main thread."""
+    r = result.rendered
+    if not r.text.strip():
+        clipboard.restore(saved)
+        chime("Basso")
+        return
+    rtf = clipboard.rtf_from_html(r.rtf_html or r.html) if r.html else None
+    clipboard.write(r.html, r.text, rtf)
+    chime("Tink" if r.html else "Pop")
+
+
+# ---------------------------------------------------------------------------
+# Event tap
+# ---------------------------------------------------------------------------
+
+
+class Daemon:
+    def __init__(self, allow_inference: bool, log: Log):
+        self.allow_inference = allow_inference
+        self.log = log
+        self.results: queue.Queue = queue.Queue()
+        self.busy = threading.Lock()
+        self.tap = None
+
+    # -- worker ------------------------------------------------------------
+
+    def _work(self, profile: str = "document") -> None:
+        if not self.busy.acquire(blocking=False):
+            self.log("  (already capturing)")
+            return
+        try:
+            self.log(f"hotkey ({profile})")
+            result, saved = run_capture(self.allow_inference, self.log, profile)
+            self.results.put((result, saved))
+        except Exception as exc:  # never let a failure kill the daemon
+            self.log(f"  ! capture failed: {exc!r}")
+        finally:
+            self.busy.release()
+
+    # -- main thread -------------------------------------------------------
+
+    def drain(self) -> None:
+        while True:
+            try:
+                result, saved = self.results.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                publish(result, saved, self.log)
+                report(self.log, result)
+            except Exception as exc:
+                self.log(f"  ! publish failed: {exc!r}")
+
+    # -- tap ---------------------------------------------------------------
+
+    def on_event(self, proxy, event_type, event, refcon):
+        if event_type in (
+            Quartz.kCGEventTapDisabledByTimeout,
+            Quartz.kCGEventTapDisabledByUserInput,
+        ):
+            # The system switches a tap off if it ever stalls; switch it back on.
+            if self.tap is not None:
+                Quartz.CGEventTapEnable(self.tap, True)
+                self.log("  (event tap re-enabled)")
+            return event
+
+        # A drag is where the selection actually is. Recording its two ends is
+        # two tuples and no work, which is what a tap callback is allowed to
+        # cost -- the system disables one that stalls.
+        if event_type in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+            location = Quartz.CGEventGetLocation(event)
+            capture_mod.note_mouse(
+                event_type == Quartz.kCGEventLeftMouseDown,
+                (float(location.x), float(location.y)),
+            )
+            return event
+
+        if event_type != Quartz.kCGEventKeyDown:
+            return event
+
+        code = Quartz.CGEventGetIntegerValueField(
+            event, Quartz.kCGKeyboardEventKeycode
+        )
+        flags = Quartz.CGEventGetFlags(event)
+        if code in PROFILE_FOR_KEY and (flags & CONSIDERED) == WANTED:
+            threading.Thread(
+                target=self._work,
+                args=(PROFILE_FOR_KEY[code],),
+                daemon=True,
+            ).start()
+            return None  # swallow, so the keystroke reaches nothing else
+        return event
+
+    def run(self) -> int:
+        self.tap = Quartz.CGEventTapCreate(
+            Quartz.kCGSessionEventTap,
+            Quartz.kCGHeadInsertEventTap,
+            Quartz.kCGEventTapOptionDefault,
+            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
+            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseUp),
+            self.on_event,
+            None,
+        )
+        if not self.tap:
+            self.log(
+                "! could not create the event tap. Grant Accessibility to the "
+                "app running this (Terminal, iTerm, ...) in System Settings > "
+                "Privacy & Security > Accessibility, then start it again."
+            )
+            return 1
+
+        source = Quartz.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+        loop = Quartz.CFRunLoopGetCurrent()
+        Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(self.tap, True)
+
+        # Results are published from the main thread; this timer is what gets
+        # them there without the worker touching AppKit.
+        Quartz.CFRunLoopAddTimer(
+            loop,
+            Quartz.CFRunLoopTimerCreate(
+                None, Quartz.CFAbsoluteTimeGetCurrent(), 0.05, 0, 0,
+                lambda timer, info: self.drain(), None,
+            ),
+            Quartz.kCFRunLoopCommonModes,
+        )
+
+        self.log(
+            f"ready — ⌥⇧C for a document, ⌥⇧S for a spreadsheet"
+            f"  (inference {'on' if self.allow_inference else 'off'}, "
+            f"model {SETTINGS.model if self.allow_inference else '-'})"
+        )
+        self.log(f"log: {self.log.path}")
+        try:
+            Quartz.CFRunLoopRun()
+        except KeyboardInterrupt:
+            self.log("stopped")
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="switch",
+        description="Capture a selection with its formatting and structure intact.",
+    )
+    parser.add_argument(
+        "--allow-inference",
+        action="store_true",
+        help=(
+            "permit a model to classify layout regions that geometry cannot "
+            "resolve. Sends geometry only -- never the text of your document."
+        ),
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="capture the current selection immediately and exit",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("document", "spreadsheet"),
+        default="document",
+        help=(
+            "what to optimise the copy for. A document keeps headings, lists "
+            "and tables; a spreadsheet gets one row per line and no blank rows."
+        ),
+    )
+    parser.add_argument("--quiet", action="store_true", help="log to file only")
+    args = parser.parse_args(argv)
+
+    log = Log(SETTINGS.log_path, echo=not args.quiet)
+
+    if not capture_mod.trusted():
+        # Prompting is what puts this process in the Accessibility list at all.
+        # Without it a bundle launched by Launch Services never appears there,
+        # so there is nothing for the user to switch on.
+        bundle = Path(sys.executable)
+        for parent in Path(__file__).resolve().parents:
+            if parent.suffix == ".app":
+                bundle = parent
+                break
+        capture_mod.trusted(prompt=True)
+        log(
+            "! Accessibility permission is missing. Grant it to "
+            f"{bundle.name} under System Settings > Privacy & Security > "
+            "Accessibility, then start it again. The grant is per application, "
+            "so granting it to a terminal does not cover the bundle."
+        )
+        return 1
+
+    if args.allow_inference and not SETTINGS.can_infer:
+        log("! --allow-inference given but OPENAI_API_KEY is not set; staying local")
+        args.allow_inference = False
+
+    if args.once:
+        result, saved = run_capture(args.allow_inference, log, args.profile)
+        publish(result, saved, log)
+        report(log, result)
+        return 0 if result.rendered.text.strip() else 1
+
+    return Daemon(args.allow_inference, log).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
