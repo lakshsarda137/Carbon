@@ -128,9 +128,14 @@ can achieve and must be treated as fixed inputs.
 - **C13 — A destination re-interprets block-level styling on a container.**
   Google Docs discards a block's borders, ignores a page-level fill, and applies
   a margin declared on a table to the paragraph inside every one of its cells.
-  What a browser does with the markup is therefore not what the destination
-  does with it, and a container is the wrong place to state anything
-  block-level.
+  It also *charges the table for padding it is told to drop*: measured
+  2026-08-07 in a 468pt body, cells declaring `padding:0` yield a 456.75pt
+  table, zeroing only the row's outer edges yields 466.8pt, and declaring
+  nothing yields 468pt with the text inset. The zero is honoured when the cell
+  is drawn but has already been taken out of the width. What a browser does with
+  the markup is therefore not what the destination does with it — the three
+  spellings are pixel-identical in a browser at every width — and a container is
+  the wrong place to state anything block-level.
 - **C14 — Emphasis is a relation between the faces on a page, not a property of
   one face.** A font's descriptor carries a single bold bit that producers
   frequently leave clear, and its name may say Medium, Book or nothing at all.

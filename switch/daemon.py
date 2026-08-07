@@ -87,8 +87,12 @@ def report(log: Log, result: Result) -> None:
 
     pages = ", ".join(str(p + 1) for p in result.pages) or "-"
     kind = "rich" if r.html else "plain text only"
+    # The application's own account of the selection, beside ours. A short copy
+    # is either a short selection or a lost tail, and only these two numbers
+    # together say which -- see `Result.reported`.
+    asked = f"{result.recovered} of {result.reported} reported | " if result.reported else ""
     log(
-        f"  {len(r.text)} chars | pages {pages} | {result.tables} table(s) | "
+        f"  {len(r.text)} chars | {asked}pages {pages} | {result.tables} table(s) | "
         f"{kind} | layers: {'+'.join(result.layers) or 'none'} | "
         f"{result.elapsed * 1000:.0f}ms"
         + (f" | {result.inference_calls} inference call(s)" if result.inference_calls else "")

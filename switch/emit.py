@@ -639,6 +639,38 @@ def _stop_row(p) -> bool:
 STOP_COL_TOL = 4.0
 
 
+def _edge_padding(first: bool, last: bool) -> dict[str, str]:
+    """Zero padding on the edges that carry a claim, silence between columns.
+
+    Google Docs charges a pasted table for the cell padding it is told to drop.
+    Measured in Docs, 2026-08-07, on a two-column row in a 468pt body:
+
+        padding:0 on every cell        table  456.75pt   (11.25pt short)
+        zero on the outer edges only   table  466.8pt
+        no padding stated at all       table  468pt, text inset 5pt each side
+
+    Docs honours `padding:0` when it *draws* the cell -- the text does sit
+    flush -- but it has already taken the padding out of the width it gives the
+    table, so the whole grid ends short of the margin. That is what put every
+    date on the résumé about two characters left of the bullets beside them,
+    while the left column stayed flush: the right-hand stop *is* the table's
+    right edge, so the table's missing width comes off the stop.
+
+    So state zero only where a position is being claimed -- the row opens at the
+    selection's left margin and the right-hand stop is its right margin -- and
+    say nothing about the space between two columns, which no measurement is
+    being made of and which each destination may set as it likes. Top and bottom
+    are stated because they cost no width and Docs' own 5pt would otherwise
+    spread every row of an entry apart (the same symptom as mistake 8).
+    """
+    padding = {"padding-top": "0", "padding-bottom": "0"}
+    if first:
+        padding["padding-left"] = "0"
+    if last:
+        padding["padding-right"] = "0"
+    return padding
+
+
 def _stop_grid(rows: list[list[Line]], left: float, right: float) -> list[float]:
     """The shared column boundaries of a run of stop rows.
 
@@ -786,10 +818,14 @@ def _aligned_rows_html(
             end = bounds[i + 1]
             if i == 0 and start > 0:
                 width = (grid[start] - grid[0]) / span * 100
-                cells.append(
-                    f'<td colspan="{start}" style="width:{width:.1f}%;'
-                    'padding:0;border:hidden"></td>'
+                lead = _style_attr(
+                    {
+                        "width": f"{width:.1f}%",
+                        "border": "hidden",
+                        **_edge_padding(first=True, last=False),
+                    }
                 )
+                cells.append(f'<td colspan="{start}"{lead}></td>')
             base = _dominant(piece.runs, scale)
             style = dict(base)
             # A piece set against the right margin is right-set; anywhere else
@@ -804,8 +840,12 @@ def _aligned_rows_html(
                 {
                     "text-align": align,
                     "width": f"{width:.1f}%",
-                    "padding": "0",
                     "border": "hidden",
+                    # The row's first cell is the spacer when there is one.
+                    **_edge_padding(
+                        first=i == 0 and start == 0,
+                        last=i == len(pieces) - 1,
+                    ),
                 }
             )
             # ...and a piece set flush against the right margin is an entry
@@ -834,15 +874,12 @@ def _aligned_rows_html(
     # border-collapse -- which includes more than one destination that matters
     # -- read only these, and a table is drawn bordered unless it says otherwise.
     #
-    # `cellpadding` for the same reason and against a measured symptom: every
-    # cell here says `padding:0`, and in Google Docs the résumé's dates still
-    # stop about 20pt short of the margin its own body text reaches, while the
-    # left column starts flush. 20pt is four of the 0.069in Docs pads a table
-    # cell with by default -- so it is substituting its own padding for the one
-    # we state, which is the same thing it does to every other box property on a
-    # container. This is the legacy lever for it. **Unverified in Docs**: it
-    # cannot be driven from here, and WebKit already honoured `padding:0`, so
-    # rendering shows nothing either way.
+    # `cellpadding="0"` keeps the space between two columns at nothing in a
+    # browser and in AppKit's RTF importer, which is what it was always there
+    # for. Google Docs ignores it outright -- measured 2026-08-07: a table
+    # carrying `cellpadding="0"` and no CSS padding still arrives with Docs' own
+    # 5pt on every cell edge -- so it is `_edge_padding` and not this that
+    # decides where the row's outer edges land there.
     return (
         f'<table border="0" cellpadding="0" cellspacing="0"{_style_attr(table_style)}>'
         + "".join(html_rows)

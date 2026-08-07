@@ -1884,6 +1884,147 @@ def case_stop_rows_do_not_wrap():
         ("no entry is given a column of no width",
          all(float(w) > 1.0 for g in grids for w in g)),
         ("the capture stays fast", r.elapsed < 1.0),
+    ] + _stop_row_edges(html)
+
+
+def case_hanging_indent_wrap():
+    """A wrapped line of a list item belongs to that item, not beside it.
+
+    Reported 2026-08-07 against the constitution's `8.a.iv`: "Market and sell to
+    the general Rice public, setting up time and location" and "for merchandise
+    distribution." are one sentence, one item, and both begin at x=180 -- and
+    the second arrived as a paragraph of its own, a blank line under its own
+    first half and at a different indent.
+
+    The item's marker hangs to the left of its text -- "iv." at 150.85, the text
+    at 180.00 -- and the continuation was being measured against the block's
+    leftmost edge, which is the marker's. 29.15pt against a tolerance of 28.5:
+    over by the width of the marker. Wrapped lines of a hanging indent align
+    under the *text*, which is what a hanging indent is.
+
+    Built rather than shipped, so the one measurement it turns on -- a marker
+    set apart from the text it introduces, and a wrap under that text -- is
+    stated here instead of hidden in a binary. `test_cases/*.pdf` is gitignored,
+    so the real page cannot be a case even though it is the reported one.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page()
+    for x, y, text in [
+        (90, 100, "5. Duties of the Treasurer"),
+        (126, 118, "a. Manage club finances and do proper analyses to determine the"),
+        (144, 136, "spending habits for events;"),
+        (126, 154, "b. Establish a system for accounting for all expenses and receipts;"),
+        # The marker and its text are separate pieces of one visual line...
+        (150, 172, "iv."),
+        (180, 172, "Market and sell to the general Rice public, setting up a time and"),
+        # ...and the item wraps under the text, 30pt right of the marker.
+        (180, 190, "location for merchandise distribution."),
+        (90, 208, "6. Duties of the Freshman Representative"),
+    ]:
+        page.insert_text((x, y), text, fontname="helv", fontsize=11)
+    path = Path(tempfile.mkdtemp()) / "hanging.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0))
+    html, plain = r.rendered.html, r.rendered.text
+    item = next(
+        (m.group(1) for m in re.finditer(r"<li[^>]*>(.*?)</li>", html, re.S)
+         if "Market and sell" in re.sub(r"<[^>]+>", "", m.group(1))),
+        "",
+    )
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the item is emitted as a list item", bool(item)),
+        # The whole of the claim: one sentence, one item. Naming neither the
+        # rule nor the markup that satisfies it -- an emitter that kept them
+        # together some other way passes, and the shipped one before today's
+        # fix does not.
+        ("the wrapped half stays inside its own item",
+         "for merchandise distribution." in re.sub(r"<[^>]+>", "", item)),
+        # ...and is not left standing outside as a block of its own, which is
+        # the shape the user saw: a blank line, then a differently-indented
+        # orphan. Checked in the plain form too, since that is what a chat
+        # client is handed.
+        ("no orphan paragraph is left beside it",
+         not re.search(r"<p[^>]*>\s*location for merchandise", html)),
+        # In the plain form too, which is all a chat client is handed. Squeezing
+        # the whitespace first would make this vacuous -- the blank line is the
+        # entire defect, and normalising it away passes against the broken code.
+        ("the sentence is unbroken in the plain form",
+         "time and location for merchandise distribution." in plain),
+        # The guard in the other direction: the wrap must not become a level of
+        # its own, and the outline around it must survive unchanged.
+        ("the wrap is not read as a deeper level", _list_depth(html)[1] <= 3),
+        ("the items around it are untouched",
+         "Establish a system for accounting" in plain
+         and "Duties of the Freshman Representative" in plain),
+    ]
+
+
+def _stop_row_edges(html: str) -> list[tuple[str, bool]]:
+    """Where a stop row claims a position, and where it declines to.
+
+    Reported 2026-08-07: in Google Docs every date sat about two characters
+    left of the bullets beside it while the left column stayed flush. Measured
+    there the same day, on a 468pt body: a stop table whose cells all said
+    `padding:0` arrived **456.75pt** wide, and the right-hand stop *is* the
+    table's right edge, so the whole 11.25pt came off the date. The same table
+    with zero stated only on the row's two outer edges arrives 466.8pt.
+
+    Google Docs charges a pasted table for the padding it is told to drop, and
+    honours the zero when it draws -- so the cost is invisible in a browser,
+    where all three spellings are pixel-identical. That is why this is asserted
+    on the markup: the only renderer that can tell them apart cannot be driven
+    from here. The claim is still a claim about position and not about a
+    mechanism -- an emitter that reached the margin some other way would state
+    these edges too, and one that says `padding:0` everywhere cannot.
+    """
+    rows = [
+        re.findall(r"<td([^>]*)>", row)
+        for table in re.findall(r"<table[^>]*>.*?</table>", html, re.S)
+        for row in re.findall(r"<tr>(.*?)</tr>", table, re.S)
+    ]
+    rows = [cells for cells in rows if len(cells) > 1]
+    if not rows:
+        return [("stop rows are emitted at all", False)]
+    def zeroed(cell: str, side: str) -> bool:
+        """Whether this cell is stated to have no padding on that side.
+
+        The shorthand counts: `padding:0` is a zero on all four, and asserting
+        against the long form alone would pass on the very markup this exists
+        to keep out.
+        """
+        return bool(
+            re.search(rf"padding-{side}:\s*0", cell)
+            or re.search(r"padding:\s*0(?![.\d])", cell)
+        )
+
+    inner = [  # every edge that faces another column rather than the margin
+        (cell, side)
+        for cells in rows
+        for i, cell in enumerate(cells)
+        for side in (
+            (["right"] if i < len(cells) - 1 else [])
+            + (["left"] if i > 0 else [])
+        )
+    ]
+    return [
+        (f"every row opens flush with the margin ({len(rows)} rows)",
+         all(zeroed(cells[0], "left") for cells in rows)),
+        ("every right-hand stop is flush with the margin",
+         all(zeroed(cells[-1], "right") for cells in rows)),
+        # And nowhere else. A zero stated on an edge between two columns claims
+        # a position no measurement was made of, and Google Docs charges the
+        # table for it: 11.25pt of a 468pt body, taken off the right-hand stop.
+        (f"no zero is claimed between two columns ({len(inner)} such edges)",
+         not any(zeroed(cell, side) for cell, side in inner)),
+        # ...while the vertical zeros stay, or Docs' own 5pt spreads every entry
+        # away from its own bullets (mistake 8, in the other direction).
+        ("the rows are not spread apart",
+         all(zeroed(cell, "top") and zeroed(cell, "bottom")
+             for cells in rows for cell in cells)),
     ]
 
 
@@ -2097,6 +2238,7 @@ CASES = [
     ("drag geometry", case_drag_geometry),
     ("unreported neighbours", case_unreported_neighbours),
     ("stop rows do not wrap", case_stop_rows_do_not_wrap),
+    ("hanging indent wrap", case_hanging_indent_wrap),
     ("bulleted page", case_bulleted_page),
     ("grid under a rule", case_grid_under_a_rule),
     ("measured typography", case_measured_typography),

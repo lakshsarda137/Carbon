@@ -294,6 +294,13 @@ class Result:
     inference_calls: int = 0
     elapsed: float = 0.0
     integrity_ok: bool = True
+    # How much the application said was selected, folded, beside how much of it
+    # came back. Reported 2026-08-07: "I tried to copy the entire document but
+    # only part of it pasted", and the log said only how long the *answer* was --
+    # so there was no way to tell a short report from a lost tail without a
+    # human at the trackpad. These two numbers separate them in one line.
+    reported: int = 0
+    recovered: int = 0
 
 
 ANCHOR = 60
@@ -953,6 +960,24 @@ def process(
             "empty boxes"
         )
 
+    # What the application said was selected, against what came back. On the
+    # drag rung the file is the answer and the report is only a staleness test,
+    # so a difference there means nothing; on every other rung the report *is*
+    # the request, and coming back with much less of it than was asked for is
+    # the "only part of it pasted" symptom, which until now was silent.
+    reported = len(fold(cap.text))
+    recovered = len(fold(rendered.text))
+    if (
+        "drag-geometry" not in layers
+        and reported
+        and recovered < reported * MIN_LOCATED_FRACTION
+    ):
+        warnings.append(
+            f"the application reported {reported} characters as selected and "
+            f"only {recovered} were found in the file; the rest of the "
+            "selection is missing from this copy"
+        )
+
     rendered.warnings = warnings
     rendered.integrity_ok = ok
     return Result(
@@ -964,4 +989,6 @@ def process(
         inference_calls=calls,
         elapsed=time.monotonic() - started,
         integrity_ok=ok,
+        reported=reported,
+        recovered=recovered,
     )

@@ -970,6 +970,28 @@ def _first_word_width(line: Line) -> float:
     return 0.0
 
 
+def _continues_at(current: list[Line]) -> float:
+    """Where a wrapped line of this block has to begin.
+
+    The block's own left edge -- *except* that a marker hangs to the left of the
+    text it introduces, and the wrapped lines of that item align under the text,
+    not under the marker. That is what a hanging indent is.
+
+    Measured against the marker instead, the constitution's `8.a.iv` broke: its
+    "iv." sits at 150.85 and its text at 180.00, so the second line of the item
+    -- "for merchandise distribution.", at 180.00 like the first -- was 29.15pt
+    from the block's leftmost edge against a tolerance of 28.5, and arrived as a
+    paragraph of its own, a blank line below its own sentence and indented
+    differently. A hair over, and the hair was the width of the marker.
+
+    Only a piece that is *nothing but* a marker is skipped. Where the extractor
+    hands back "a. Manage design..." as one piece there is no hanging edge to
+    find and the block's own left edge is the answer, unchanged.
+    """
+    text = [l for l in current if not _BARE_MARKER.match(l.text.strip())]
+    return min(l.bbox[0] for l in (text or current))
+
+
 def build_paragraphs(
     lines: list[Line], base: float, marks=None, right: float | None = None
 ) -> list[Paragraph]:
@@ -1077,7 +1099,7 @@ def build_paragraphs(
             # A continuation of a wrapped line begins at the paragraph's own left
             # edge. A line starting somewhere else belongs to a different block,
             # however close it happens to sit vertically.
-            or abs(line.bbox[0] - min(l.bbox[0] for l in current))
+            or abs(line.bbox[0] - _continues_at(current))
             > max(leading * 2.5, 8.0)
         )
         if breaks:

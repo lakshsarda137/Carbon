@@ -162,8 +162,8 @@ into rows of cells and never rewords them, and the comparison discards
 whitespace, which is all that differs. The suite asserts the two profiles'
 character multisets are equal.
 
-Verified on 2026-08-06 across 236 pages of 160 assorted PDFs — zero integrity
-failures, zero errors, mean 52 ms per page and 356 ms at worst, and no page
+Verified on 2026-08-07 across 236 pages of 160 assorted PDFs — zero integrity
+failures, zero errors, mean 56 ms per page and 375 ms at worst, and no page
 gaining a table it does not have.
 
 ## Test suite
@@ -187,7 +187,7 @@ A whole-page capture is the easy case and hides a whole class of failure: it
 always contains every bullet, so it never notices that the one at the boundary
 of a real selection is missing.
 
-As of 2026-08-07 that is **257 checks across 29 cases**.
+As of 2026-08-07 that is **284 checks across 31 cases**.
 
 `render.py` is the newer half, and it exists because the rest of the suite reads
 markup while a user reads a rendering. Those are not the same thing: a style
@@ -216,6 +216,15 @@ five-line throwaway script says about one assertion in seconds.
 the source page beside the exact HTML the clipboard receives. Markup that reads
 correctly can still paste badly — see the Google Docs note under Caveats — and
 the only way to know is to look at it.
+
+**Google Docs can now be measured directly**, which for a long time it could
+not. Write the real clipboard, drive a browser to a *fresh* `docs.new`, paste,
+then fetch `https://docs.google.com/document/d/<id>/export?format=html` from
+inside the page: the exported stylesheet states every column's width in points,
+every cell's padding, and the body width. That loop found a defect no browser
+can see — the paste before and after the fix is pixel-identical in Chrome at
+every width, and 11.25pt different in Docs. Anything claimed about Docs should
+be measured this way or labelled as unverified.
 
 The daemon does **not** reload. Restart it after touching anything in `switch/`,
 or the next test measures the old code.
@@ -256,6 +265,25 @@ pages need none.
   borders, ignores page-level fills, and applies a margin declared on a `<table>`
   to the paragraph inside every one of its cells. Everything block-level is
   therefore written on the paragraph rather than on the container.
+- **Google Docs charges a pasted table for the cell padding it is told to drop.**
+  Measured 2026-08-07 in a 468pt body: cells declaring `padding:0` produce a
+  456.75pt table; zeroing only the row's two outer edges produces 466.8pt;
+  declaring nothing produces 468pt with the text inset 5pt. Docs honours the zero
+  when it *draws* the cell but has already taken the padding out of the width it
+  gives the table — so a right-aligned entry, whose right edge is the table's
+  right edge, lands short of the margin the body text reaches. Zero is therefore
+  declared only on the two edges that claim a position. Nothing about the cells
+  moves the total; only the table's own declared width does, and Docs honours
+  `max-width` too, so no over-declaration exists that a browser would clamp and
+  Docs would not.
+- **A Google Docs document can end up painting text it does not contain**, and a
+  reload does not clear it. Seen 2026-08-07 on a document that had been pasted
+  into and select-all-replaced a dozen times: Docs' own word count and Google's
+  exporter both reported one résumé, while the editor drew a whole unrelated
+  outline below it, overlapping the last line. A paste into that document looked
+  truncated and was not. **The screen is not the document** — check the daemon's
+  log line and Tools ▸ Word count before believing a short paste, and start a new
+  document rather than trying to repair one in that state.
 - **Google Docs reads the CSS spelling of a list's numbering, not the HTML
   attribute.** `<ol type="a">` is ignored outright and every level is numbered
   `1. 2. 3.`; `list-style-type:lower-alpha` is honoured. It does not derive the
