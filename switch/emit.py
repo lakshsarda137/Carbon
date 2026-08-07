@@ -429,10 +429,18 @@ def _divider_html() -> str:
     already maps onto a horizontal line, and Google Docs discards block-level
     borders on paste. It contributes no characters, so the content check sees
     nothing at all.
+
+    Google Docs was observed (2026-08-07) drawing a section rule starting well
+    right of the heading above it, where WebKit draws it flush left. Note what
+    that means: the shorthand below already sets the left margin to zero, so
+    Docs is not filling in a value we left unsaid -- it is **overriding an
+    explicit one**, which is the same behaviour as the box properties it
+    discards on containers. Stating it harder cannot fix it; only not being a
+    block-level container can. Unsolved.
     """
     return (
         '<hr style="border:none;border-top:1px solid #000000;'
-        'margin:0.15em 0 0.35em 0">'
+        'width:100%;margin:0.15em 0 0.35em 0;padding:0">'
     )
 
 
@@ -722,7 +730,16 @@ def _aligned_rows_html(
                 style["background-color"] = f"#{background:06x}"
             inner = _shade(_inline(_line_pairs([piece]), base, scale), background)
             colspan = f' colspan="{end - start}"' if end - start > 1 else ""
-            cells.append(f"<td{colspan}{_style_attr(style)}>{inner}</td>")
+            # The width as a legacy attribute as well as in CSS, for the same
+            # reason `border="0"` is written beside `border:hidden`: some
+            # importers read only the attribute. Google Docs was observed
+            # (2026-08-07) sizing two consecutive stop-row tables independently
+            # from their contents -- so a résumé's dates, declared at an
+            # identical 26.8% in both tables and landing on the same pixel in
+            # WebKit, arrived at two different right edges.
+            cells.append(
+                f'<td{colspan} width="{width:.0f}%"{_style_attr(style)}>{inner}</td>'
+            )
         html_rows.append(f"<tr>{''.join(cells)}</tr>")
     # The legacy attribute as well as the style. Importers that predate CSS
     # border-collapse -- which includes more than one destination that matters
