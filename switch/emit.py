@@ -730,6 +730,18 @@ def _list_item_html(
     base = _dominant(item.runs, scale)
     style = dict(base)
     style["margin"] = "0 0 0.15em 0"
+    # On the item as well as on the list. An importer that rebuilds a list item
+    # by item reads it here and never looks at the `<ol>`; Google Docs numbers
+    # correctly-nested levels `1. 2. 3.` regardless of what the `<ol>` says, so
+    # every place the statement can be made is worth making it.
+    if not item.drawn_marker:
+        kind = marker_kind(item.marker)
+        if kind != "bullet":
+            letters = item.marker.strip("() .)")
+            css = _OL_CSS[_OL_TYPE[kind]]
+            if kind != "decimal" and letters[:1].isupper():
+                css = css.replace("lower", "upper")
+            style["list-style-type"] = css
     background = shading.behind(_box(item.lines)) if shading else None
     inner = _shade(_inline(pairs, base, scale), background)
     plain = "".join(text for _, text in pairs).strip()
@@ -741,6 +753,28 @@ def _list_item_html(
 # the delimiter. "1)" and "(1)" therefore arrive as "1.", which is reported
 # rather than left silent (SR-2).
 _OL_TYPE = {"decimal": "1", "alpha": "a", "roman": "i"}
+
+# The same thing said in CSS. Both are emitted, because destinations disagree
+# about which one they read and neither is redundant: AppKit's importer honours
+# the attribute, and Google Docs was observed (2026-08-07) to ignore it outright
+# and number every level `1. 2. 3.` -- including levels the markup had correctly
+# nested, so it is not deriving the style from the depth either. `list-style-type`
+# is the modern spelling of the same statement and is the remaining thing that
+# has not been tried.
+_OL_CSS = {
+    "1": "decimal",
+    "a": "lower-alpha",
+    "A": "upper-alpha",
+    "i": "lower-roman",
+    "I": "upper-roman",
+}
+
+
+def _with_list_style(style_attr: str, value: str) -> str:
+    """Add `list-style-type` to an already-rendered style attribute."""
+    if not style_attr:
+        return f' style="list-style-type:{value}"'
+    return style_attr[:-1] + f";list-style-type:{value}" + style_attr[-1]
 
 
 def _list_html(
@@ -759,6 +793,9 @@ def _list_html(
         kind_char = kind_char.upper()
     start = marker_value(marker)
     attrs = f' type="{kind_char}"' + (f' start="{start}"' if start != 1 else "")
+    # Said twice, in the attribute and in CSS. A destination reads one or the
+    # other and there is no way to know which from here.
+    style_attr = _with_list_style(style_attr, _OL_CSS[kind_char])
     note = ""
     if not marker.strip().endswith("."):
         note = (
