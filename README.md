@@ -372,6 +372,33 @@ pages need none.
   right column's *wrapped* lines then join whichever label is nearest on the
   left. Nothing measured so far tells the two arrangements apart; `CLAUDE.md`
   records the attempts and why each failed.
+
+  A second approach was built and backed out in August 2026: read the column
+  from a left edge that several lines start at, then give each line a cell
+  without moving anything. It reads the syllabus correctly and leaves a résumé
+  alone — a piece that ends on the right margin is a right-hand stop, not a
+  column, which is the whole of that guard. It fails on a **two-column form**:
+  an arrival card measures the same by corridor width, row sharing, left-edge
+  repetition, height coverage and words per line, and must not become a table,
+  because a pasted table takes its vertical layout from its own rows and the
+  blank lines the form draws between its groups disappear. Unsolved.
+- **A line set in small capitals is not a subscript.** Its dominant point size is
+  the small-cap one, which is smaller than the body text beside it, so the rule
+  that pulls a raised or lowered fragment back onto the line it belongs to used
+  to claim it — and on a two-column page that dragged a label into the *other*
+  column's row. A script never both holds a character as large as the line it
+  rides on and hangs below that line's foot; a small-capitals label does both.
+- **A name is not a list item just because it begins "B."** A timetable's
+  "B. M. (HL)" was pasted as list item B with its own first letter removed. An
+  ordinal is demoted only on evidence against it: the same ordinal used twice
+  with nothing counting, or — inside a table cell, which always arrives whole —
+  no sibling at all. A page holding only "2." is question 2 of a list that began
+  on the page before, and keeps its numbering.
+- **Text centred inside a table cell arrives centred.** A cell is never told how
+  wide it will be, so symmetry against its margins cannot be measured; centred
+  lines share a midpoint instead, whatever the cell measures around them. Read
+  as three separate left indents — which is what a cell used to get — the widest
+  of them took 23pt out of a 37pt column and broke "1 hr" over two lines.
 - **A numbered section heading is a heading, not a list item**, when its number
   and its words are both set above the page's body size — otherwise "1. Overview"
   would be pasted as a numbered list and take the destination's own indent

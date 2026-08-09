@@ -282,6 +282,112 @@ def _alignment(p: Paragraph, left_origin: float, right_edge: float) -> str:
     return ""
 
 
+def _stray_ordinal(blocks: list, index: int, in_cell: bool) -> bool:
+    """A lone item enumerated as the middle of a sequence that is not there.
+
+    "B. M. (HL)" is a subject's name in a timetable cell, and by its text alone
+    it cannot be told from item B of a list. Emitted as one, the "B." leaves the
+    text -- the list draws its own marker -- and the destination applies its own
+    list indent, so two rows of the Grade 12 timetable arrived shifted right of
+    every other row while their names read "M. (HL)" and "M. (SL)".
+
+    An enumeration *counts*. That is the whole of the test, and it is what
+    separates the two cases that look identical one item at a time:
+
+      an exam paper's "(c)"  -- (a), (b) and (d) are on the page too, separated
+                                by the ruled answer lines between them, so the
+                                items are not adjacent and never were. A real
+                                list, and it stays one.
+      a timetable's "B."     -- the only other alpha item on the page is the
+                                "B." of the row beneath. Two items, one ordinal,
+                                nothing counting.
+      an application's "Q."  -- four items, every one of them Q.
+
+    So what is looked for is not absence of evidence but evidence against: the
+    *same* ordinal used more than once, and no other value of its kind anywhere.
+    A list never numbers two items alike, so a repeat is positive proof that
+    these are not items at all.
+
+    Where that evidence has to come from depends on how complete the view is,
+    and the two are not the same:
+
+      inside a table cell -- a cell arrives whole. A drag cannot take half of
+        one, so an item with no sibling *here* has none, and a lone "B." is
+        enough on its own. This is the timetable, whose two "B." rows sit in
+        different cells and so never meet.
+      at page level -- a page can be the middle of a list. A homework sheet
+        holding only "2." is question 2 of a list that opened on the page
+        before, and demoting it because nothing else is visible costs six
+        corpus pages their numbering to buy nothing. So here it takes the
+        positive proof: the *same* ordinal used twice.
+
+    Opening the sequence needs no evidence at all: "1." or "a." is believed on
+    its own, and a bullet enumerates nothing so is always believed.
+
+    Costs nothing at the boundary: the marker is only ever removed when a list
+    is actually emitted, so what a demoted item loses is the list markup, not a
+    character.
+    """
+    b = blocks[index]
+    marker = getattr(b, "marker", "")
+    if not marker or marker_kind(marker) == "bullet":
+        return False
+    value = marker_value(marker)
+    if value == 1:
+        return False
+    kind = marker_kind(marker)
+    repeated = False
+    for other in blocks:
+        if other is b or getattr(other, "kind", "") != "listitem":
+            continue
+        theirs = getattr(other, "marker", "")
+        if not theirs or marker_kind(theirs) != kind:
+            continue
+        if marker_value(theirs) != value:
+            return False  # something of this kind counts: a real enumeration
+        repeated = True
+    return repeated or in_cell
+
+
+def _centred_lines(lines: list[Line]) -> bool:
+    """Whether a group of lines share a centre but not a left edge.
+
+    `_alignment` reads symmetry against the margins, which is the right measure
+    wherever the margins are known. Inside a table cell they are not: the cell
+    is as wide as the destination decides to make it, so the caller passes no
+    right edge and alignment was simply never recovered there.
+
+    It does not have to be. Lines set centred share a midpoint *by
+    construction*, whatever the cell measures around them, and lines set flush
+    left share a left edge instead. The Grade 12 timetable's durations sit at
+    253.2, 253.2 and 253.2 while starting at 227.1, 236.9 and 243.3.
+
+    Reproduced as three separate left indents -- which is what a cell got --
+    the widest was 23pt inside a column Google Docs gives 37pt, leaving 14pt
+    for "1 hr". So the indent was not merely putting the text in the wrong
+    place: it was what made the text wrap.
+
+    Both tests are needed. Lines of similar length set flush left also share a
+    centre; what separates them is that they share their left edge too.
+
+    Asked of the whole cell, not of one paragraph. The three durations above are
+    three paragraphs of one line each -- the document ends every one of them --
+    so nothing inside a single paragraph could ever see that they line up.
+    """
+    lines = [l for l in lines if l.runs and l.text.strip()]
+    if len(lines) < 2:
+        return False
+    size = max(
+        (r.size for l in lines for r in l.runs if r.text.strip()), default=10.0
+    )
+    tol = max(2.0, 0.35 * size)
+    centres = [(l.bbox[0] + l.bbox[2]) / 2.0 for l in lines]
+    if max(centres) - min(centres) > tol:
+        return False
+    lefts = [l.bbox[0] for l in lines]
+    return max(lefts) - min(lefts) > tol
+
+
 # A destination's own default is around this, so stating anything near it says
 # nothing; a document that sets its text more openly than this meant to.
 LEADING_DEFAULT = 1.35
@@ -347,6 +453,7 @@ def _paragraph_html(
     scale: float = 1.0,
     shading: "Shading | None" = None,
     right_edge: float | None = None,
+    centred: bool = False,
 ) -> str:
     runs = p.runs
     base = _dominant(runs, scale)
@@ -358,7 +465,13 @@ def _paragraph_html(
     if background is not None:
         style["background-color"] = f"#{background:06x}"
 
-    align = _alignment(p, left_origin, right_edge) if right_edge is not None else ""
+    # Inside a table cell the container's width is not known, so symmetry
+    # against margins cannot be measured -- but it does not have to be.
+    align = (
+        _alignment(p, left_origin, right_edge)
+        if right_edge is not None
+        else ("center" if centred else "")
+    )
     if align:
         style["text-align"] = align
     else:
@@ -433,7 +546,12 @@ def _cell_html(
         if p.text.strip()
     ]
     parts, texts, dropped, added, _ = _flow(
-        paragraphs, scale, shading, min(l.bbox[0] for l in cell), None
+        paragraphs,
+        scale,
+        shading,
+        min(l.bbox[0] for l in cell),
+        None,
+        centred=_centred_lines(cell),
     )
     return (
         f"<td{span}{_style_attr(style)}>" + "".join(parts) + "</td>",
@@ -1259,6 +1377,7 @@ def _flow(
     left_origin: float,
     midpoint: float | None,
     span: float | None = None,
+    centred: bool = False,
 ) -> tuple[list[str], list[str], str, str, list[str]]:
     """Render a sequence of blocks. The one place block markup is decided.
 
@@ -1355,7 +1474,9 @@ def _flow(
         # marker, the gap after it, and the hanging indent on wrapped lines. A
         # run ends where the kind of enumeration changes, so a numbered list
         # following bullets does not inherit their markup.
-        if b.kind == "listitem":
+        if b.kind == "listitem" and not _stray_ordinal(
+            blocks, index, midpoint is None
+        ):
             run_start = index
             base_level = b.level
             # A run ends where the list does, not where the enumeration changes.
@@ -1426,7 +1547,12 @@ def _flow(
             continue
 
         html_parts.append(
-            spaced(_paragraph_html(b, left_origin, scale, shading, right_edge), start)
+            spaced(
+                _paragraph_html(
+                    b, left_origin, scale, shading, right_edge, centred
+                ),
+                start,
+            )
         )
         text_parts.append(b.text.strip())
         index += 1

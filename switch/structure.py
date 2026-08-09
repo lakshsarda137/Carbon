@@ -31,6 +31,12 @@ from .model import SCRIPT_MAX_SIZE_RATIO, Line, Run
 # point before the "x" ends, which is why "set apart to the right" never
 # recognised one.
 SCRIPT_MAX_GAP_EMS = 0.6
+# How far a script may hang below the foot of the line it rides on, as a share
+# of its own height. A subscript is lowered by a fraction of its size and stays
+# largely inside; a whole line of text set below another hangs much further.
+# Measured: the deepest formula fragment that must keep riding hangs 15%, the
+# small-capitals label that must stop hangs 42%. See `_rides_in_band`.
+SCRIPT_MAX_HANG = 0.33
 # A gap has to be too wide to be word spacing before it means a tab stop. Same
 # threshold `evidence._split_wide_gaps` uses to break a baseline into pieces in
 # the first place, so the two readings of one gap cannot disagree.
@@ -493,8 +499,28 @@ def _rides_in_band(ref: Line, l: Line) -> bool:
 
     Being smaller is required, or two consecutive lines of body text -- whose
     boxes always overlap a little -- would collapse into one row.
+
+    But `Line.size` is the size most of a line's *characters* are set in, and a
+    line set in small capitals reports the small-cap size while its own capitals
+    stand at full height. The STAT 310 syllabus's "CLASS MEETING TIME:" measures
+    8.7 against 10.9 body text, so it read as smaller than the other column's
+    wrapped line and was pulled into its row: the paste said "CLASS MEETING
+    TIME: exam days or university holidays:", which is not a layout error but a
+    change to what the document says.
+
+    Two things together disqualify it, because either alone is wrong. A formula
+    fragment routinely holds a character larger than its neighbour (a tall
+    bracket beside a digit), and routinely dips below it. What no script does is
+    both at once: hold a character as large as the line it supposedly rides on
+    *and* hang below that line's foot. None of 201 riders sampled across the
+    corpus does, the syllabus label does, and every fragment of the two maths
+    documents keeps riding.
     """
     if l.size >= ref.size:
+        return False
+    biggest = max((r.size for r in l.runs if r.text.strip()), default=0.0)
+    hangs = max(0.0, l.bbox[3] - ref.bbox[3]) / max(l.bbox[3] - l.bbox[1], 1e-6)
+    if biggest >= ref.size and hangs > SCRIPT_MAX_HANG:
         return False
     overlap = min(ref.bbox[3], l.bbox[3]) - max(ref.bbox[1], l.bbox[1])
     return overlap > 0.5 * (l.bbox[3] - l.bbox[1])

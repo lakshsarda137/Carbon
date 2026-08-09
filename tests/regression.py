@@ -2217,6 +2217,173 @@ def case_drag_geometry():
     return checks
 
 
+def case_cell_typography():
+    """Inside a table cell: a name is not a list, and centred text is centred.
+
+    Both reported 2026-08-08 against `Grade - 12 - 1st Semester Syllabus`.
+
+    "B. M. (HL)" is a subject's name and by its text alone cannot be told from
+    item B of a list. Emitted as one, the "B." left the text -- the list draws
+    its own marker -- and Google Docs added its own list indent, so two rows of
+    the timetable sat shifted right of every other row reading "M. (HL)".
+
+    The durations in that table are centred in their column: 253.2, 253.2 and
+    253.2, starting at 227.1, 236.9 and 243.3. A cell is passed no right edge,
+    since the destination decides how wide it is, so alignment was never
+    recovered there and each line arrived as a left indent instead -- 23pt of
+    one inside a column Docs gives 37pt, which left 14pt for "1 hr" and broke it
+    over two lines. The indent was not misplacing the text; it was wrapping it.
+
+    Lines set centred share a midpoint whatever the cell measures around them,
+    which is a thing that can be read off the lines alone.
+    """
+    import tempfile
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=300)
+    size = 10.0
+    cols = [40, 160, 280, 420]
+    rows_y = [40, 130, 220]
+    for x in cols:
+        page.draw_line((x, rows_y[0]), (x, rows_y[-1]), width=0.6)
+    for y in rows_y:
+        page.draw_line((cols[0], y), (cols[-1], y), width=0.6)
+
+    def centred(x0, x1, y, text):
+        width = fitz.get_text_length(text, "helv", size)
+        page.insert_text(((x0 + x1 - width) / 2.0, y), text,
+                         fontname="helv", fontsize=size)
+
+    # Left cell of each row: a name that reads exactly like a list marker.
+    page.insert_text((50, 70), "B. M. (HL)", fontname="helv", fontsize=size)
+    page.insert_text((50, 160), "B. M. (SL)", fontname="helv", fontsize=size)
+    # Middle cell: three durations, each centred in its own column.
+    for i, (y, text) in enumerate(
+        ((60, "1 hr 15 min"), (85, "45 min"), (110, "1 hr"))
+    ):
+        centred(cols[1], cols[2], y, text)
+    for y, text in ((150, "1 hr 30 min"), (175, "45 min"), (200, "2 hr")):
+        centred(cols[1], cols[2], y, text)
+    for y, text in ((70, "Chapter 1-34"), (160, "Chapter 1-10")):
+        page.insert_text((cols[2] + 10, y), text, fontname="helv", fontsize=size)
+    path = Path(tempfile.mkdtemp()) / "cell_typography.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0))
+    html, plain = r.rendered.html, r.rendered.text
+    flat = re.sub(r"<[^>]+>", "", html)
+    name_cell = cell_body(html, "M. (HL)")
+    timing_cell = cell_body(html, "45 min")
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("a table is recognised", "<table" in html),
+        # The name keeps its own first letter, in both forms.
+        ("the name is not read as a list item", "<ol" not in name_cell),
+        ("the name keeps its B.", "B. M. (HL)" in flat and "B. M. (HL)" in plain),
+        # The durations are centred, not pushed right by three different indents.
+        ("the centred column is centred", "text-align:center" in timing_cell),
+        ("...and carries no left indent", "margin-left" not in timing_cell),
+        # A cell whose lines share a left edge says nothing about centring and
+        # must not be guessed at.
+        ("a flush-left cell is left alone",
+         "text-align:center" not in cell_holding(html, "Chapter 1-34")),
+    ]
+
+
+def case_small_capitals_label():
+    """A label in small capitals is not a script, however small it measures.
+
+    Reported 2026-08-07 against the STAT 310 syllabus. Its top block sets two
+    independent columns of entries side by side, and the paste read
+
+        CLASS MEETING TIME:\texam days or university holidays:
+
+    where the right-hand half is a wrapped continuation of OFFICE HOURS, in the
+    *other* column. The paste says the class meets on exam days, which the page
+    does not.
+
+    Rows band on where a line's box starts, and these two start 5.52pt apart
+    against a tolerance of 5.45 -- so the ordinary test correctly refuses them,
+    by 0.07pt. What fused them is `_rides_in_band`, the rescue written for the
+    formula sheet's subscripts, which admits a *smaller* line into the row
+    above. "CLASS MEETING TIME:" is set in small capitals, so its dominant size
+    is the small-cap 8.7 against 10.9 body text, and it reads as smaller while
+    its own capitals stand at full height.
+
+    Built rather than shipped, so the two measurements it turns on -- a label
+    whose dominant size is below body while it holds a body-size character, and
+    a neighbour it overlaps but hangs below -- are stated here rather than
+    hidden in a binary. The real page is in ~/Downloads and is not in the repo.
+    """
+    import tempfile
+
+    body, small = 10.91, 8.73
+
+    def small_caps(page, x, baseline, text):
+        """Each word's initial at body size, the rest one size down."""
+        initial = True
+        for ch in text:
+            size = body if (initial or not ch.isalpha()) else small
+            page.insert_text((x, baseline), ch, fontname="helv", fontsize=size)
+            x += fitz.get_text_length(ch, "helv", size)
+            initial = not ch.isalpha()
+
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    # Left column: an entry every 20.7pt, each labelled in small capitals.
+    for baseline, label, value, vx in (
+        (252.0, "INSTRUCTOR: ", "Jane Harper", 150.0),
+        (272.7, "EMAIL: ", "jmh3@univ.edu", 115.0),
+        (293.4, "OFFICE: ", "Maxfield (MXF) 224", 120.0),
+    ):
+        small_caps(page, 72.27, baseline, label)
+        page.insert_text((vx, baseline), value, fontname="helv", fontsize=body)
+    # The label that must stay in its own column...
+    small_caps(page, 72.27, 314.1, "CLASS MEETING TIME:")
+    page.insert_text((99.27, 327.6), "Mon & Wed 2:00-3:15 pm",
+                     fontname="helv", fontsize=body)
+    # ...and the right column, whose entry wraps onto a line that lands 5.5pt
+    # above it -- just outside the row tolerance, so only the script rescue can
+    # reach across and fuse the two columns together.
+    small_caps(page, 297.62, 294.2, "OFFICE HOURS:")
+    page.insert_text((387.38, 294.2), "Starting Week 2; not held on",
+                     fontname="helv", fontsize=body)
+    page.insert_text((324.62, 308.6), "exam days or university holidays:",
+                     fontname="helv", fontsize=body)
+    path = Path(tempfile.mkdtemp()) / "small_capitals.pdf"
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0))
+    plain, html = r.rendered.text, r.rendered.html
+    # Tags are stripped to nothing, not to a space: a small-capitals label is
+    # emitted one span per size, so "C" and "LASS MEETING TIME" are separated by
+    # markup and a space-substituting strip leaves "C LASS M EETING T IME" --
+    # which no assertion about the label can ever match, passing whatever the
+    # code does.
+    flat = re.sub(r"<[^>]+>", "", html)
+    fused = [
+        line for line in plain.split("\n")
+        if "CLASS MEETING TIME" in line and "exam days" in line
+    ]
+    return [
+        ("integrity holds", r.integrity_ok),
+        # The whole of the claim, and the sentence the user would read. Named
+        # in neither the rule nor the emitted form, so an emitter that keeps
+        # them apart some other way passes -- and the shipped one before this
+        # fix does not.
+        ("the label does not swallow the other column's line", not fused),
+        ("...in the rendered form too",
+         not re.search(r"CLASS MEETING TIME:\s*exam days", flat)),
+        # Both halves still travel: this must not be fixed by dropping one.
+        ("the label survives", "CLASS MEETING TIME" in plain),
+        ("the wrapped line survives", "exam days or university holidays" in plain),
+        # And the rescue itself still works where it was meant to: the small
+        # line of a genuine script is still pulled into the row it rides on.
+        ("a real script still rides on its line",
+         "Mon & Wed 2:00-3:15 pm" in plain),
+    ]
+
+
 def case_divider_through_a_space():
     """A rule between two cells passes through the space, not between glyphs.
 
@@ -2292,6 +2459,8 @@ def case_divider_through_a_space():
 
 
 CASES = [
+    ("cell typography", case_cell_typography),
+    ("small capitals label", case_small_capitals_label),
     ("divider through a space", case_divider_through_a_space),
     ("line breaks", case_line_breaks),
     ("full width row", case_full_width_row),
