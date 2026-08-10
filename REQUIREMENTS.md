@@ -464,6 +464,20 @@ The project is successful when, without any document-specific configuration:
 - **Q10** A paragraph is indented from the selection's left edge; a stop-row
   grid is laid out from that edge. They agree in Google Docs and disagree in a
   browser, so one of the two is placing text where the document does not.
+- **Q11** Should a line with content on one side only be admitted to a run of
+  stop rows, with the other cells empty? Today it ends the run, which is what
+  splits one side-by-side block into several tables and strands the odd row out
+  (`Unit 4: Limit theorems`, `25% Exam 2`). Admitting it needs a test that
+  excludes the ordinary paragraph — the candidate is "its text opens at an
+  *interior* column the run already states, never at the page margin".
+- **Q12** Should a column be measured from a piece's left edge or from its first
+  inked character? The two differ only where a stored fragment begins with
+  whitespace, and the STAT 310 letter-grade table is the case: the page puts
+  every `[` at 123.27 / 213.41 / 303.55 / 393.69, but measured from the fragment
+  the same brackets read 117.8 / 123.3 / 114.8. Recovering it requires cutting a
+  piece rather than re-routing existing ones, which is a change of a different
+  risk class (see CLAUDE.md, *Two kinds of change*): unrestricted it would cut
+  53.6% of corpus pages, restricted to runs already forming a table, 4.5%.
 
 ---
 

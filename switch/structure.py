@@ -613,6 +613,15 @@ def _layout_columns(lines: list[Line], base: float) -> list[float] | None:
 # A corridor separating two blocks set side by side. Both signatures have to
 # agree before anything is reordered, because reordering is the one thing that
 # can move a line away from the line it belongs with.
+#
+# A count, not a share of the region, and that is measured rather than assumed.
+# Requiring each side to be a quarter of what it splits is the obvious
+# "proportional" form and it is wrong: two columns need not be similar in size.
+# The remittance stub's payee block is 7 lines against 29 of amounts -- 21.6% --
+# and its split is the one this whole mechanism exists to make. The false splits
+# it would have stopped sit at 5.3% and 6.2%, but a mark scheme's genuine-looking
+# false one sits at 16.7% and the stub has a correct cut at 14.3%, so the good
+# and the bad overlap and no share separates them. See the handoff.
 SIDE_BY_SIDE_MIN_LINES = 4
 SIDE_BY_SIDE_MAX_COOCCURRENCE = 0.15
 
@@ -736,6 +745,21 @@ def _ordered_blocks(lines: list[Line], base: float) -> list[Line]:
     scattered the very payee block this exists to keep together. A page holding
     several side-by-side structures therefore has only its widest corridor
     honoured; the rest keep baseline order.
+
+    Re-measured 2026-08-10, because the one-level rule reads like a hedge and
+    is not. Recursing changes **no** page of 253 whole-page corpus captures --
+    it never even finds a second region on one -- and a page built with two
+    regions one above the other proves it does what it claims. It still cannot
+    ship, and the reason is not the emitted order at all: `order_variants`
+    serialises the page in this order, so reordering changes what a *reported
+    selection* maps onto. The remittance stub's drag, anchored between "tear
+    along" and its own last line, went from 545 characters to 362 -- the whole
+    amounts column, every label from Invoice Number to Remittance Amount, fell
+    outside the range and never reached the paste.
+
+    So a second region can only be looked for after locating, on the lines a
+    capture already holds, never in the order the page is matched against.
+    Nothing about that is expensive; it is simply a different place to stand.
     """
     if not lines:
         return []

@@ -191,6 +191,11 @@ class Run:
     # PDF has no underline attribute; it is a rule drawn beneath the word, and
     # is recovered from geometry by `evidence.mark_underlines` (C4, FR-4).
     underline: bool = False
+    # The address this stretch of text points at, if the page draws a link over
+    # it. A PDF link is an annotation with a rectangle, not a property of the
+    # text, so this is read back off the geometry by `evidence.attach_links`
+    # exactly as underlines are (C4, FR-4). Empty for text that links nowhere.
+    link: str = ""
     color: int = 0x000000
     line_no: int = 0  # index of the source line within the page
     origin: str = "pdf"  # evidence layer that supplied this run
@@ -235,6 +240,7 @@ class Run:
             self.superscript,
             self.subscript,
             self.underline,
+            self.link,
         )
 
 

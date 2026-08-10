@@ -29,6 +29,7 @@ from .structure import (
     marker_kind,
     marker_length,
     marker_value,
+    set_apart,
 )
 
 
@@ -164,6 +165,12 @@ def _inline(
             piece = f"<u>{piece}</u>"
         if delta:
             piece = f"<span{_style_attr(delta)}>{piece}</span>"
+        # Outside the span, so the colour and weight the document states for the
+        # link text survive: a destination styles its own links and would
+        # otherwise repaint them. Carries no characters, so like a divider this
+        # is fidelity the integrity check never has to pay for.
+        if run.link:
+            piece = f'<a href="{html_mod.escape(run.link, quote=True)}">{piece}</a>'
         out.append(piece)
     return "".join(out)
 
@@ -756,8 +763,135 @@ def _stop_row(p) -> bool:
 # smaller than this is not worth a cell of its own.
 STOP_COL_TOL = 4.0
 
+# White that two cells set side by side must have between them, in ems. Far
+# below `TAB_STOP_MIN_EMS`, because a row admitted by `_fits_grid` is precisely
+# one whose gap is *not* wide enough to be a stop -- this only asks that the two
+# do not touch. See `_fits_grid` for the measurements either side of it.
+CELL_MIN_GAP_EMS = 1.0
 
-def _edge_padding(first: bool, last: bool) -> dict[str, str]:
+
+def _row_groups(pieces: list[Line], grid: list[float]) -> list[list[Line]]:
+    """A row's pieces gathered into the cells they belong to.
+
+    A cell begins where the author set a stop, and nowhere else -- `set_apart`,
+    the same test that made these separate pieces to begin with, so a genuine
+    stop row still gets one cell per piece -- **or** where the block has already
+    stated a column and the piece opens at it. That second clause is the whole
+    of the syllabus fix: "Howard Keck Hall 100" reaches to within 21.7pt of the
+    297.6 that three other rows put a piece at, too close to count as a stop on
+    its own, and it is the column that says the text beside it is another cell
+    rather than the next few words.
+    """
+    groups: list[list[Line]] = []
+    for piece in pieces:
+        opens_column = any(
+            abs(piece.bbox[0] - stop) <= STOP_COL_TOL for stop in grid[1:-1]
+        )
+        if groups and not (opens_column or set_apart(groups[-1][-1], piece)):
+            groups[-1].append(piece)
+        else:
+            groups.append([piece])
+    return groups
+
+
+def _fits_grid(p, grid: list[float] | None) -> bool:
+    """A row that opens at a column the block already states, on its own too narrow.
+
+    `_stop_row` asks each row in isolation, so whether its pieces are cells
+    depends on how long its own left-hand text happens to be. On the STAT 310
+    syllabus that is the whole defect: three rows put a piece at exactly 297.6
+    and are read as two cells, while "CLASS LOCATION: Howard Keck Hall 100"
+    reaches to within 21.7pt of the same 297.6 -- under the 27.25 a gap needs to
+    be a stop -- so its row is emitted as running text and the room name fuses
+    into "Howard Keck Hall 100 DROP-IN STUDY".
+
+    A column is a property of the block, not of the row. Once the rows that do
+    qualify have stated one, a row with a piece *at* it belongs to it, and no
+    new tolerance is involved: the piece starts at the stated column or it does
+    not. The line must still be one visual line -- a wrapped paragraph whose
+    second line happens to begin at a column is not a row of cells.
+    """
+    from .structure import same_visual_line
+
+    if not isinstance(p, Paragraph) or p.kind == "listitem" or not grid:
+        return False
+    if len(p.lines) < 2:
+        return False
+    pieces = sorted(p.lines, key=lambda l: l.bbox[0])
+    if not all(
+        same_visual_line(prev, line) for prev, line in zip(pieces, pieces[1:])
+    ):
+        return False
+    # Every cell of the row must open somewhere the block states -- its left
+    # margin, or one of its columns. "A piece lands on a column" alone is far
+    # too weak: a formula sheet's glyphs are scattered across the width, so one
+    # of them falls within 4pt of any position you care to name, and admitting
+    # those rows chopped `u_n = ar^(n-1)` into seven cells. Being *entirely*
+    # explained by the columns is what a row of a table is.
+    interior = grid[1:-1]
+    if not interior:
+        return False
+    groups = _row_groups(pieces, grid)
+    if len(groups) < 2:
+        return False
+    # Two cells set side by side do not touch, and cannot overlap. A formula
+    # sheet's fragments do both -- measured on 0606_w22_qp_11 p2, the gaps
+    # between the groups of one admitted row are 0.4, **-10.2**, 34.7 and 0.0,
+    # a negative one meaning the next group starts left of where the last ended.
+    # Every row that should be admitted clears a character's width: the
+    # syllabus at 2.0 and 7.8, a mark scheme's glossary at 1.6 and 1.9.
+    for prev, group in zip(groups, groups[1:]):
+        em = max(prev[-1].size, group[0].size, 1.0)
+        if group[0].bbox[0] - prev[-1].bbox[2] < em * CELL_MIN_GAP_EMS:
+            return False
+    opens_at = [group[0].bbox[0] for group in groups]
+    return all(
+        abs(x - grid[0]) <= STOP_COL_TOL
+        or any(abs(x - stop) <= STOP_COL_TOL for stop in interior)
+        for x in opens_at
+    ) and any(
+        any(abs(x - stop) <= STOP_COL_TOL for stop in interior) for x in opens_at
+    )
+
+
+def _row_spacing(rows: list[list[Line]]) -> dict[int, float]:
+    """The white above each row, beyond the run's own usual -- see `_extra_space`.
+
+    A run of rows is one table, so the gap a form draws between two groups no
+    longer falls between two blocks and `spaced()` has nothing to write it on:
+    it hands the space to the paragraph *before* a table, and inside a table
+    there is no paragraph. The Singapore arrival card separates its groups with
+    19pt where its usual gap is 4, and every one of those breaks disappears the
+    moment its rows share a table.
+
+    Written as the cell's own top padding rather than as a margin on the row or
+    the table: Google Docs discards box properties on a container, and vertical
+    padding is the one thing it demonstrably does honour -- its own 5pt default
+    is what `_edge_padding` exists to switch off.
+    """
+    spans = [
+        (min(p.bbox[1] for p in pieces), max(p.bbox[3] for p in pieces))
+        for pieces in rows
+    ]
+    gaps = {
+        i: spans[i][0] - spans[i - 1][1]
+        for i in range(1, len(rows))
+        if spans[i][0] - spans[i - 1][1] >= 0
+    }
+    if not gaps:
+        return {}
+    usual = statistics.median(gaps.values())
+    sizes = [p.size for pieces in rows for p in pieces if p.size]
+    body = statistics.median(sizes) if sizes else 11.0
+    floor, ceiling = body * SPACE_MIN_EMS, body * SPACE_MAX_EMS
+    return {
+        i: min(gap - usual, ceiling)
+        for i, gap in gaps.items()
+        if gap - usual >= floor
+    }
+
+
+def _edge_padding(first: bool, last: bool, top: float = 0.0) -> dict[str, str]:
     """Zero padding on the edges that carry a claim, silence between columns.
 
     Google Docs charges a pasted table for the cell padding it is told to drop.
@@ -781,7 +915,10 @@ def _edge_padding(first: bool, last: bool) -> dict[str, str]:
     are stated because they cost no width and Docs' own 5pt would otherwise
     spread every row of an entry apart (the same symptom as mistake 8).
     """
-    padding = {"padding-top": "0", "padding-bottom": "0"}
+    padding = {
+        "padding-top": f"{top:.1f}pt" if top > 0 else "0",
+        "padding-bottom": "0",
+    }
     if first:
         padding["padding-left"] = "0"
     if last:
@@ -839,6 +976,95 @@ def _stop_grid(rows: list[list[Line]], left: float, right: float) -> list[float]
     return [left] + sorted(stops) + [right]
 
 
+class _Group:
+    """Pieces of one row that share a column, standing in for a single piece.
+
+    Carries the union of their boxes and all their runs, so every test below --
+    which column it opens at, whether it reaches the right margin, how wide it
+    is -- reads the same as it does of one piece.
+    """
+
+    __slots__ = ("lines", "bbox", "runs", "size")
+
+    def __init__(self, lines: list[Line]) -> None:
+        self.lines = lines
+        self.bbox = (
+            min(l.bbox[0] for l in lines),
+            min(l.bbox[1] for l in lines),
+            max(l.bbox[2] for l in lines),
+            max(l.bbox[3] for l in lines),
+        )
+        self.runs = [r for l in lines for r in l.runs]
+        self.size = max(l.size for l in lines)
+
+
+def _clear_of_text(grid: list[float], rows: list[list[Line]]) -> list[float]:
+    """Drop boundaries that a piece of these rows runs straight through.
+
+    A column boundary is a line you could rule down the page without cutting a
+    word in half. Nothing in the old grid tested that, and on the STAT 310
+    syllabus it is the whole difference between two columns and six: the bullet
+    "• Mon, 3:30-5:00pm" hangs 6.8pt right of the 297.6 that `TAs:`,
+    `OFFICE HOURS:` and `DROP-IN STUDY:` all open at, which is past
+    `STOP_COL_TOL`, so 304.4 was recorded as a column of its own. Measured over
+    that section: 297.6 is crossed by nothing, while 304.4 is crossed by three
+    pieces, 321.9 by four and the two indent stops by five and six.
+
+    A crossing alone does not condemn a boundary, and two weaker forms of this
+    were built and measured before this one. **Dropping every crossed boundary**
+    cost the remittance stub the column its four amounts sit at -- one long
+    "$ ______________" spans it, as a cell with a colspan is entitled to -- and
+    every figure came out in a cell of zero width. **Keeping any boundary two
+    rows open at** let the bullet through, because a run is often only two rows
+    long and one opening against one crossing is a tie.
+
+    So the test is *near-duplication*, which is what the case actually is: a
+    boundary is dropped only when another boundary within one em is opened by
+    at least as many rows and crossed by fewer. 304.4 is 6.8pt from 297.6, is
+    opened by the same one row and crossed by one more, so it is the worse
+    description of the same column. Nothing on an exam cover page has a
+    neighbour like that, which is what the weaker forms got wrong there.
+
+    So the bullet needs no special case -- 304.4 is simply not a legal boundary,
+    and the row falls back to the nearest one that is.
+
+    Pruned against the rows of *this* run, never against the selection. The
+    candidate stops are still measured over every stop row there is, which is
+    what keeps one stop used six times from becoming six columns; but whether a
+    boundary is clear is a question about the rows it would divide. Over a whole
+    page every candidate is crossed by the first full-width paragraph, and the
+    Unit 1-7 block's own real column dies with them.
+    """
+    sizes = [piece.size for pieces in rows for piece in pieces if piece.size]
+    em = statistics.median(sizes) if sizes else 11.0
+    tally = {}
+    for x in grid[1:-1]:
+        crossed = sum(
+            any(piece.bbox[0] < x < piece.bbox[2] for piece in pieces)
+            for pieces in rows
+        )
+        opened = sum(
+            any(abs(piece.bbox[0] - x) <= STOP_COL_TOL for piece in pieces)
+            for pieces in rows
+        )
+        tally[x] = (crossed, opened)
+
+    def duplicates(x: float) -> bool:
+        crossed, opened = tally[x]
+        if not crossed:
+            return False
+        return any(
+            y != x
+            and abs(y - x) <= em
+            and tally[y][1] >= opened
+            and tally[y][0] < crossed
+            for y in tally
+        )
+
+    interior = [x for x in grid[1:-1] if not duplicates(x)]
+    return [grid[0]] + interior + [grid[-1]]
+
+
 def _aligned_rows_html(
     paragraphs: list[Paragraph],
     scale: float,
@@ -876,6 +1102,7 @@ def _aligned_rows_html(
     # different columns.
     if grid is None:
         grid = _stop_grid(rows, left, right)
+    grid = _clear_of_text(grid, rows)
     flush = max(6.0, span * 0.02)
 
     def column_of(x: float) -> int:
@@ -908,8 +1135,15 @@ def _aligned_rows_html(
         "border": "hidden",
         "margin": "0 0 0.15em 0",
     }
+    spacing = _row_spacing(rows)
     html_rows = []
-    for pieces in rows:
+    for row_index, every_piece in enumerate(rows):
+        # A row admitted by `_fits_grid` was not set entirely to stops, so its
+        # right-hand side arrives as several pieces -- "DROP-IN STUDY:
+        # Peer-led," / "drop-in" / "study" / "ses-" -- separated by ordinary
+        # word spacing. Each cell is one group of them.
+        pieces = [_Group(group) for group in _row_groups(every_piece, grid)]
+        top_pad = spacing.get(row_index, 0.0) * scale
         cells = []
         # Every piece of a stop row was a single line in the document --
         # `_stop_row` admits nothing else -- so none of them wants to break.
@@ -940,7 +1174,7 @@ def _aligned_rows_html(
                     {
                         "width": f"{width:.1f}%",
                         "border": "hidden",
-                        **_edge_padding(first=True, last=False),
+                        **_edge_padding(first=True, last=False, top=top_pad),
                     }
                 )
                 cells.append(f'<td colspan="{start}"{lead}></td>')
@@ -948,9 +1182,20 @@ def _aligned_rows_html(
             style = dict(base)
             # A piece set against the right margin is right-set; anywhere else
             # its stop is its left edge.
+            # ...and only if it leaves slack on the left of its column. A piece
+            # that both opens at its column and reaches the margin is not set
+            # against the margin, it merely fills the column -- which is what
+            # every row admitted by `_fits_grid` does, since its right-hand
+            # cell is running text that wraps. Right-aligning those pushed
+            # "OFFICE HOURS:" and "DROP-IN STUDY:" out to the right edge in
+            # Google Docs while "TAs:" stayed at the column, so one column read
+            # as three. Costs the resume nothing: its leftmost date opens the
+            # shared right-hand column by construction, so its box already
+            # spans that column and either alignment draws it identically.
+            at_margin = i == len(pieces) - 1 and piece.bbox[2] >= right - flush
             align = (
                 "right"
-                if i == len(pieces) - 1 and piece.bbox[2] >= right - flush
+                if at_margin and piece.bbox[0] - grid[start] > STOP_COL_TOL
                 else "left"
             )
             width = (grid[end] - grid[start]) / span * 100
@@ -963,6 +1208,7 @@ def _aligned_rows_html(
                     **_edge_padding(
                         first=i == 0 and start == 0,
                         last=i == len(pieces) - 1,
+                        top=top_pad,
                     ),
                 }
             )
@@ -970,12 +1216,16 @@ def _aligned_rows_html(
             # whatever its width. The remittance stub's "$ ______________" is
             # both the widest piece of its row and plainly not the running text
             # of it, so width alone picked the wrong one to sacrifice.
-            if piece is not flows or align == "right":
+            # Reaching the margin is what makes a piece an entry, and that is a
+            # separate question from whether it is *set* against the margin --
+            # a cell that fills its column reaches it without being right-set.
+            # Only the second decides alignment; both still refuse to wrap.
+            if piece is not flows or at_margin:
                 style["white-space"] = "nowrap"
             background = shading.behind(piece.bbox) if shading else None
             if background is not None:
                 style["background-color"] = f"#{background:06x}"
-            inner = _shade(_inline(_line_pairs([piece]), base, scale), background)
+            inner = _shade(_inline(_line_pairs(piece.lines), base, scale), background)
             colspan = f' colspan="{end - start}"' if end - start > 1 else ""
             # The width as a legacy attribute as well as in CSS, for the same
             # reason `border="0"` is written beside `border:hidden`: some
@@ -1525,13 +1775,20 @@ def _flow(
         # list: what the destination does to two adjacent tables is not what it
         # does to two rows of one. Only at the top level: inside a table cell
         # (midpoint None) a nested table is worse than the tabs.
+        # A run opens on a row the author plainly set to stops, and may then
+        # take in rows that merely land on the columns those rows stated. Never
+        # the other way round: `_fits_grid` alone would let a column measured
+        # somewhere else in the selection start a table here.
         if midpoint is not None and _stop_row(b):
             pairs = []
             while (
                 index < len(blocks)
                 and isinstance(blocks[index], Paragraph)
                 and blocks[index].kind != "listitem"
-                and _stop_row(blocks[index])
+                and (
+                    _stop_row(blocks[index])
+                    or _fits_grid(blocks[index], shared_grid)
+                )
             ):
                 pairs.append(blocks[index])
                 text_parts.append(blocks[index].text.strip())

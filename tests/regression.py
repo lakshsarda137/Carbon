@@ -2458,8 +2458,104 @@ def case_divider_through_a_space():
     return out
 
 
+def case_block_wide_column():
+    """A column is a property of the block, not of the row it appears in.
+
+    Reported 2026-08-10 against the STAT 310 syllabus, and confirmed in Google
+    Docs both before and after. Its top block puts a piece at 297.6 on three
+    rows, but "CLASS LOCATION: Howard Keck Hall 100" runs long enough that only
+    21.7pt of white is left before that column -- under the 27.25 `set_apart`
+    needs -- so that row was not a stop row, and the paste read
+
+        CLASS LOCATION: Howard Keck Hall 100 DROP-IN STUDY: Peer-led, ...
+
+    as one sentence, with the room apparently called "Howard Keck Hall 100
+    DROP-IN STUDY". The other two rows became one-row tables, so the same
+    column arrived at three different x in Docs.
+
+    Built rather than shipped, so the one measurement it turns on is stated
+    here: the long row's gap is placed *between* one em and `TAB_STOP_MIN_EMS`,
+    the only band where the old rule and the new one disagree. The fourth row
+    is set a group's worth of white below the third, which no paragraph can
+    carry once the rows share a table (`_row_spacing`).
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_block_column_case.pdf"
+    size, left, right = 11.0, 72.0, 540.0
+    long_label = "CLASS LOCATION: Howard Keck Hall 100"
+    # The column sits a hair over one em past the longest left-hand entry, so
+    # the gap is too narrow to be a stop and too wide for the two to touch.
+    gap = size * 2.0
+    column = left + fitz.get_text_length(long_label, fontsize=size) + gap
+    rows = [
+        (73.0, "EMAIL: jmh3@example.edu", "TAS:"),
+        (91.0, "OFFICE: Maxfield 224", "OFFICE HOURS: by appointment"),
+        (109.0, long_label, "DROP-IN STUDY: peer led"),
+        # A group break: 19pt where the rows above are 18 apart.
+        (146.0, "PIN CODE: 100001", "NOMINEE: none"),
+    ]
+    # A bullet hangs a little right of the column its own text belongs to, far
+    # enough to look like a column of its own (`STOP_COL_TOL` is 4pt). It must
+    # not open one, or this row cuts in a different place from every row above
+    # it and Google Docs gives the section two different right-hand edges.
+    bullet_indent = size * 0.62
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((left, 40.0), "Course information for the term", fontsize=size)
+    for y, label, value in rows:
+        page.insert_text((left, y), label, fontsize=size)
+        page.insert_text((column, y), value, fontsize=size)
+    page.insert_text((left, 164.0), "PHONE: 5550100123", fontsize=size)
+    page.insert_text((column + bullet_indent, 164.0), "• Mon, 3:30-5:00pm",
+                     fontsize=size)
+    page.insert_text((left, 200.0), "A closing sentence well below the block.",
+                     fontsize=size)
+    doc.save(str(path))
+
+    result = process(capture_page(path, 0))
+    html = result.rendered.html
+    cells_by_row = rows_of(html)
+    path.unlink(missing_ok=True)
+
+    def row_holding(needle):
+        for row in re.findall(r"<tr>(.*?)</tr>", html, re.S):
+            if needle in row:
+                return [re.sub(r"<[^>]+>", "", c)
+                        for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+        return []
+
+    long_row = row_holding("Howard Keck Hall")
+    return [
+        ("integrity holds", result.integrity_ok),
+        # The reported symptom, named.
+        ("the long row's two halves are separate cells", len(long_row) == 2),
+        ("neither half swallows the other",
+         bool(long_row)
+         and "DROP-IN" not in long_row[0]
+         and "Howard Keck" not in long_row[-1]),
+        # One table, so Google Docs gives the column one position rather than
+        # sizing three tables from their own contents.
+        ("all five rows share one table", len(cells_by_row) == 5),
+        ("every row has the same number of cells",
+         len({len(r) for r in cells_by_row}) == 1),
+        # The bullet's own hang is not a column: every row must cut at the same
+        # place, or the destination sizes them independently.
+        ("the bullet's hang does not open a column of its own",
+         len({re.search(r'width="(\d+)%"', c).group(1)
+              for row in re.findall(r"<tr>(.*?)</tr>", html, re.S)
+              for c in re.findall(r"<td[^>]*>", row)[-1:]
+              if re.search(r'width="(\d+)%"', c)}) == 1),
+        # `_row_spacing`: the white a form draws between two groups, which
+        # `spaced()` cannot reach once the rows are inside one table.
+        ("the group break survives inside the table",
+         "padding-top:1" in html or "padding-top:2" in html),
+    ]
+
+
 CASES = [
     ("cell typography", case_cell_typography),
+    ("block wide column", case_block_wide_column),
     ("small capitals label", case_small_capitals_label),
     ("divider through a space", case_divider_through_a_space),
     ("line breaks", case_line_breaks),

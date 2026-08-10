@@ -7,8 +7,8 @@ Copy from a PDF and paste into Google Docs or Word with the formatting intact.
 ```bash
 cd ~/Desktop/Switch
 pip3 install -r requirements.txt
-./switchd --allow-inference          # foreground, shows a log
-./switchd --allow-inference &        # background
+./switchd                            # foreground, shows a log
+./switchd &                          # background
 ```
 
 Then select in Preview and press one of:
@@ -27,8 +27,11 @@ between blocks leaves every other row of a sheet empty.
 A *Tink* means a rich capture. A *Pop* means plain text only. A *Basso* means
 nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log`.
 
-Drop `--allow-inference` to stay entirely offline. Nothing is sent anywhere
-without that flag.
+Add `--allow-inference` only when you want a model consulted about regions the
+geometry cannot decide. It is off by default and nothing leaves the machine
+without it — and it is not free: measured 2026-08-10, two calls on one page cost
+**12.1 seconds**, and both were correctly rejected for scoring under the 0.90
+bar. The deterministic path handles more than it used to.
 
 ### As an app bundle
 
@@ -187,7 +190,7 @@ A whole-page capture is the easy case and hides a whole class of failure: it
 always contains every bullet, so it never notices that the one at the boundary
 of a real selection is missing.
 
-As of 2026-08-07 that is **290 checks across 32 cases**.
+As of 2026-08-10 that is **310 checks across 35 cases**.
 
 `render.py` is the newer half, and it exists because the rest of the suite reads
 markup while a user reads a rendering. Those are not the same thing: a style

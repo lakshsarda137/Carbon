@@ -13,6 +13,7 @@ them, so that on-screen selected text can be re-associated with its typography.
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass, replace
 
 import fitz  # PyMuPDF
@@ -130,7 +131,93 @@ def extract_runs(doc: "fitz.Document", pageno: int) -> list[Run]:
                 line_no += 1
     _relative_emphasis(runs)
     _reject_false_scripts(runs)
+    attach_links(runs, page_links(page), matrix)
     return runs
+
+
+# A link is an annotation over an area, not a property of the characters under
+# it, so which run it covers is a question about geometry. The annotation is
+# drawn a shade wider than the word -- a producer pads it so the click target is
+# comfortable -- and it stops at the word, so the run beside it overlaps only by
+# the punctuation that follows. Judged as a share of the *run's* own width the
+# two are never close: on the syllabus every covered run scores 0.95 or better
+# and every neighbour 0.33 or less.
+LINK_COVERAGE = 0.6
+
+# A scheme-less target, which a "launch" action carries: "canvas.rice.edu".
+_BARE_HOST = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+(/|$)", re.I)
+
+
+def link_target(link: dict) -> str:
+    """The address a PDF link annotation points at, or "" if it points nowhere.
+
+    Only targets that mean something outside the file survive. A `GOTO` link is
+    a jump to a page of *this* PDF: there is no such page at the destination, so
+    reproducing it as an address would invent one. A `LAUNCH` action names a
+    file, and where that file is plainly a host -- which is how a producer that
+    lost the URI action writes a web address -- it is one.
+    """
+    kind = link.get("kind")
+    if kind == fitz.LINK_URI:
+        return (link.get("uri") or "").strip()
+    if kind == fitz.LINK_LAUNCH:
+        target = (link.get("file") or "").strip()
+        if "://" in target:
+            return target
+        if _BARE_HOST.match(target):
+            return "https://" + target
+    return ""
+
+
+def page_links(page) -> list[tuple[tuple[float, float, float, float], str]]:
+    """Every reproducible link on a page, as (rectangle, address)."""
+
+    def build(p):
+        try:
+            raw = p.get_links()
+        except Exception:
+            return []
+        out = []
+        for link in raw:
+            if target := link_target(link):
+                r = fitz.Rect(link["from"])
+                out.append(((r.x0, r.y0, r.x1, r.y1), target))
+        return out
+
+    return _per_document(page, "_switch_links", build)
+
+
+def unreproducible_links(page) -> int:
+    """How many of a page's links point somewhere a paste cannot follow (SR-2)."""
+    try:
+        raw = page.get_links()
+    except Exception:
+        return 0
+    return sum(1 for link in raw if not link_target(link))
+
+
+def attach_links(runs: list[Run], links, matrix=None) -> None:
+    """Mark each run with the address drawn over it, if any."""
+    if not links:
+        return
+    placed = []
+    for (x0, y0, x1, y1), target in links:
+        if matrix is not None:
+            rect = fitz.Rect(x0, y0, x1, y1) * matrix
+            rect.normalize()
+            x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
+        placed.append(((x0, y0, x1, y1), target))
+    for run in runs:
+        width = run.x1 - run.x0
+        if width <= 0:
+            continue
+        for (x0, y0, x1, y1), target in placed:
+            if not y0 <= run.mid_y <= y1:
+                continue
+            overlap = min(run.x1, x1) - max(run.x0, x0)
+            if overlap >= width * LINK_COVERAGE:
+                run.link = target
+                break
 
 
 def _reject_false_scripts(runs: list[Run]) -> None:
