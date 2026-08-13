@@ -2156,7 +2156,9 @@ def _flat(cell: str) -> str:
     return " ".join(cell.split())
 
 
-def _padded_table(rows: list[list[str]], labelled: bool) -> tuple[str, str] | None:
+def _padded_table(
+    rows: list[list[str]], labelled: bool, ruled: bool = False
+) -> tuple[str, str] | None:
     """Rows as an aligned block, or None if it would be too wide to hold.
 
     Returns the block and the characters it added. The block is fenced by the
@@ -2204,6 +2206,16 @@ def _padded_table(rows: list[list[str]], labelled: bool) -> tuple[str, str] | No
                 ).rstrip()
             )
             added.append("|" * (columns - 1))
+        # A drawn table draws a rule between every row -- that is how its rows
+        # were found in the first place -- and once a row can occupy several
+        # lines there is nothing else to say where one ends. Reported on the
+        # STAT 310 course schedule, which draws one per week and arrived with
+        # none of them.
+        last = index == len(grid) - 1
+        if ruled and not last and not (labelled and index == 0):
+            rule = "-+-".join("-" * widths[c] for c in range(columns))
+            lines.append(rule)
+            added.append(rule)
         if labelled and index == 0:
             # A ruled-off header is the one piece of a drawn table that survives
             # into characters, and it is what makes the block read as a table
@@ -2316,8 +2328,36 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
     added: list[str] = []
     notes: list[str] = []
 
+    # The same extents the document form measures against, for the same reason:
+    # one selection, one set of stops. A grid computed per run of rows puts the
+    # same stop in a different place in each run.
+    all_lines = [
+        l
+        for b in blocks
+        for l in (
+            b.lines
+            if isinstance(b, (Paragraph, BoxGrid))
+            else [ln for row in b.cells for c in row for ln in c]
+            if isinstance(b, Table)
+            else []
+        )
+    ]
+    left_origin = min((l.bbox[0] for l in all_lines), default=0.0)
+    right_edge = max((l.bbox[2] for l in all_lines), default=0.0)
+    every = [
+        sorted(b.lines, key=lambda l: l.bbox[0])
+        for b in blocks
+        if isinstance(b, Paragraph) and b.kind != "listitem" and _stop_row(b)
+    ]
+    shared_grid = (
+        _stop_grid(every, left_origin, right_edge) if len(every) > 1 else None
+    )
+
     def walk(items: list[Block]) -> None:
-        for b in items:
+        index = 0
+        while index < len(items):
+            b = items[index]
+            index += 1
             if isinstance(b, (Divider, Picture)):
                 # Neither carries a character, and a chat window can hold
                 # neither. Drawing a rule out of hyphens would be inventing one.
@@ -2331,7 +2371,7 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                 if not any(any(c.strip() for c in row) for row in rows):
                     continue
                 labelled = _looks_like_labels(rows, b.header_rows)
-                aligned = _padded_table(rows, labelled)
+                aligned = _padded_table(rows, labelled, b.method in ("ruled", "banded"))
                 if aligned is not None:
                     body, cost = aligned
                     parts.append((f"```\n{body}\n```", "table"))
@@ -2345,6 +2385,64 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                         "window and was rewritten as one entry per row"
                     )
                 continue
+            # Pieces the author set to tab stops are a table with no borders,
+            # and the document form has always rebuilt them as one. The message
+            # form was throwing that away and emitting each row as its own
+            # paragraph -- so the syllabus's grade weights and its letter-grade
+            # scale, five columns of it, arrived as unrelated lines with a blank
+            # line between each. Same run rule as `_flow`: a row plainly set to
+            # stops opens it, and rows that merely land on the columns those
+            # rows stated may join.
+            if _stop_row(b):
+                run = [b]
+                while index < len(items):
+                    nxt = items[index]
+                    if not (
+                        isinstance(nxt, Paragraph)
+                        and nxt.kind != "listitem"
+                        and (_stop_row(nxt) or _fits_grid(nxt, shared_grid))
+                    ):
+                        break
+                    run.append(nxt)
+                    index += 1
+                grid = shared_grid or _stop_grid(
+                    [sorted(r.lines, key=lambda l: l.bbox[0]) for r in run],
+                    left_origin,
+                    right_edge,
+                )
+                rows = [
+                    [
+                        # A stop row *is* one visual line -- that is what
+                        # `_stop_row` tests -- so two pieces in one cell sit
+                        # beside each other, not under. The letter-grade scale
+                        # sets "A" and "[93, 98)" in different typefaces, which
+                        # makes them two pieces, and stacking them put the
+                        # bracket on a row of its own.
+                        " ".join(
+                            " ".join(line.text.split())
+                            for line in cell
+                            if line.text.strip()
+                        )
+                        for cell in _row_groups(
+                            sorted(r.lines, key=lambda l: l.bbox[0]), grid
+                        )
+                    ]
+                    for r in run
+                ]
+                aligned = _padded_table(rows, False)
+                if aligned is not None:
+                    body, cost = aligned
+                    parts.append((f"```\n{body}\n```", "table"))
+                    added.append(cost + "`" * 6)
+                    continue
+                # Too wide to align: fall through and emit them as they were.
+                for r in run:
+                    text, cost = _emphasised(r)
+                    if text.strip():
+                        parts.append((text, r.kind))
+                        added.append(cost)
+                continue
+
             if isinstance(b, Paragraph):
                 text, cost = _emphasised(b)
                 if not text.strip():

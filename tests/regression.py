@@ -2595,11 +2595,14 @@ def case_message_profile():
     # it and discard every one of the decisions below.
     checks.append(("no rich form is offered", r.rendered.html == ""))
 
+    # By content, not by position: aligned rows elsewhere on the page are
+    # blocks too now, and "the first one" silently became a different table.
     blocks = re.findall(r"```\n(.*?)\n```", text, re.S)
-    checks.append((f"the table is fenced for a same-width face ({len(blocks)} block(s))",
-                   len(blocks) == 1))
-    if blocks:
-        rows = [line for line in blocks[0].split("\n") if line.strip()]
+    subject = [b for b in blocks if "Subject Name" in b]
+    checks.append((f"the subject table is fenced for a same-width face "
+                   f"({len(blocks)} block(s) on the page)", len(subject) == 1))
+    if subject:
+        rows = [line for line in subject[0].split("\n") if line.strip()]
         positions = {tuple(i for i, c in enumerate(row) if c == "|") for row in rows
                      if "|" in row}
         checks.append((f"every pipe lands on one column ({len(rows)} rows)",
@@ -2659,10 +2662,16 @@ def case_message_profile():
     schedule = DOWNLOADS / "STAT 310 Syllabus Spring 2026.pdf"
     if schedule.exists():
         s = process(capture_page(schedule, 7), profile="message")
-        block = re.search(r"```\n(.*?)\n```", s.rendered.text, re.S)
-        checks.append(("the course schedule is a table", block is not None))
-        if block:
-            rows = block.group(1).split("\n")
+        found = [b for b in re.findall(r"```\n(.*?)\n```", s.rendered.text, re.S)
+                 if "Text Reference" in b]
+        checks.append(("the course schedule is a table", len(found) == 1))
+        if found:
+            rows = found[0].split("\n")
+            # The page rules off every week, and once a row can occupy several
+            # lines nothing else says where one ends.
+            checks.append((f"the rules the page draws are drawn "
+                           f"({sum(1 for r in rows if set(r) <= set('-+'))})",
+                           sum(1 for r in rows if set(r) <= set("-+")) >= 10))
             # Two days per week, on their own lines, as the page draws them --
             # flattened and re-wrapped they broke as "M (Jan 12) W" / "(Jan 14)".
             checks.append(("a cell keeps the page's own lines",
