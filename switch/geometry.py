@@ -190,13 +190,21 @@ def caret(index, point: tuple[float, float], *, opening: bool) -> int:
 
     below = [line for line in lines if line["y0"] > y]
     above = [line for line in lines if line["y1"] < y]
+    # The extreme *offset*, not the offset of the extreme line. Reading order
+    # and vertical position need not agree, and where they do not, taking the
+    # lowest line's end silently drops whatever the ordering put after it.
+    # Measured on the Singapore arrival card: the last row is a question and a
+    # short answer set out to the right, the answer's box ends 0.9pt higher, so
+    # a drag ending below the card closed at the question's end -- offset 903 of
+    # 905 -- and the "NO" never travelled. A whole-page capture kept it, which
+    # is why nothing before now had seen it.
     if opening:
         if below:
-            return min(below, key=lambda l: l["y0"])["start"]
-        return above[-1]["end"] if above else 0
+            return min(l["start"] for l in below)
+        return max(l["end"] for l in above) if above else 0
     if above:
-        return max(above, key=lambda l: l["y1"])["end"]
-    return below[0]["start"] if below else 0
+        return max(l["end"] for l in above)
+    return min(l["start"] for l in below) if below else 0
 
 
 # ---------------------------------------------------------------------------

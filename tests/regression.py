@@ -2149,6 +2149,28 @@ def case_drag_geometry():
     )
     r = process(cap)
     text = r.rendered.text
+    # A drag that ends past the foot of the page takes everything above it --
+    # including whatever reading order put last, which is not always the piece
+    # sitting lowest. The arrival card's final row is a question with a short
+    # answer out to the right whose box ends 0.9pt higher, so the closing caret
+    # landed on the question's end at offset 903 of 905 and the answer never
+    # travelled. A whole-page capture keeps it, which is why only a drag can
+    # see this.
+    import glob as _glob
+
+    cards = sorted(_glob.glob(str(DOWNLOADS / "SGArrivalCard_*.pdf")))
+    if cards:
+        card = Path(cards[-1])
+        import fitz as _fitz
+
+        _doc = _fitz.open(str(card))
+        _w, _h = _doc[1].rect.width, _doc[1].rect.height
+        tail = process(_drag_capture(card, 1, (10, 10), (_w - 10, _h - 10),
+                                     reported="Personal Information"))
+        checks.append(("a drag past the foot of the page takes the last answer",
+                       tail.rendered.text.rstrip().endswith("NO")))
+        checks.append(("and it still holds together", tail.integrity_ok))
+
     checks += [
         ("the drag locates the selection with no matching at all",
          "drag-geometry" in r.layers),
