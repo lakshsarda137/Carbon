@@ -21,7 +21,7 @@ Then select in Preview and press one of:
 
 Then paste with **⌘V**.
 
-The two profiles say exactly the same thing; only the shape differs. A sheet has
+The three profiles say exactly the same thing; only the shape differs. A sheet has
 nowhere to draw a section rule or a bullet, and the document form's blank line
 between blocks leaves every other row of a sheet empty.
 
@@ -43,9 +43,9 @@ S.No | Subject Name              | Grade
 ```
 
 Bold and italic become WhatsApp's own `*x*` and `_x_`. Underline, colour and
-typeface do not exist there and are dropped. A table too wide to hold its
-columns is rewritten as one small stack per row rather than squeezed until it
-wraps. **Only plain text is put on the clipboard** — offering a rich form beside
+typeface do not exist there and are dropped. A table with more columns than can be given
+workable room is rewritten as one small stack per row rather than squeezed until
+it wraps. **Only plain text is put on the clipboard** — offering a rich form beside
 it would invite the destination to use that instead and throw all of this away.
 
 A column too verbose for the width **wraps inside its column** rather than
