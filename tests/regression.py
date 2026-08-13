@@ -2711,8 +2711,12 @@ def case_message_profile():
     if resume:
         p = process(capture_between(resume, 0, "EDUCATION", "Multivariable"),
                     profile="message")
-        items = [l for l in p.rendered.text.split("\n") if l.startswith("• ")]
+        # Leading spaces allowed: a bullet sits on whatever step the page puts
+        # it on, and the résumé indents its bullets under their heading.
+        items = [l for l in p.rendered.text.split("\n") if l.lstrip().startswith("• ")]
         checks.append((f"a partial drag keeps every bullet ({len(items)})", len(items) == 2))
+        indents = {len(l) - len(l.lstrip()) for l in items}
+        checks.append((f"and both sit on the same step ({indents})", len(indents) == 1))
         checks.append(("the partial selection also holds", p.integrity_ok))
     return checks
 

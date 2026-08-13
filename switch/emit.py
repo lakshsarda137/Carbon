@@ -2326,6 +2326,77 @@ def _stacked_table(rows: list[list[str]], labelled: bool) -> tuple[str, str]:
     return "\n\n".join(out), "".join(added)
 
 
+# Two spaces per step. One is invisible against a proportional face; four eats
+# a quarter of a phone's width on a document nested three deep.
+INDENT_SPACES = 2
+# Two left edges closer than this are the same step, not two.
+INDENT_TOL = 6.0
+
+
+def _text_edge(block) -> float | None:
+    """Where a block's *text* begins, which is not always where the block does.
+
+    A list marker hangs to the left of the text it introduces, so an item
+    carrying a literal "•" begins 8.5pt left of a sibling whose bullet was drawn
+    as art and is not in the text at all. Measured from the block those two are
+    different indents; measured from the text they are the one indent a reader
+    sees. Same distinction `_continues_at` makes about a wrapped line, and for
+    the same reason.
+
+    The marker's width is estimated from its line's average advance rather than
+    read per character -- `rawdict` costs 200ms to answer that exactly, and the
+    result is being clustered to the nearest step anyway.
+    """
+    if not getattr(block, "lines", None):
+        return None
+    line = block.lines[0]
+    left = line.bbox[0]
+    if getattr(block, "kind", "") != "listitem":
+        return left
+    length = marker_length(block.text)
+    if not length or not line.text:
+        return left
+    advance = (line.bbox[2] - left) / max(1, len(line.text))
+    return left + advance * length
+
+
+def _indent_steps(blocks: list[Block]) -> list[float]:
+    """The distinct left edges the selection uses, shallowest first.
+
+    A message window has no ruler, so an indent in points cannot be reproduced
+    as an indent in points. What a reader actually sees is *which step* a block
+    sits on, and a document uses very few: a margin, a level, a sub-level. So
+    the edges are clustered and the step index is what travels.
+    """
+    edges = sorted(
+        edge
+        for b in blocks
+        if isinstance(b, Paragraph) and (edge := _text_edge(b)) is not None
+    )
+    steps: list[float] = []
+    for edge in edges:
+        if not steps or edge - steps[-1] > INDENT_TOL:
+            steps.append(edge)
+    return steps
+
+
+def _indented(text: str, steps: list[float], block) -> str:
+    """`text` moved right by the step its block sits on."""
+    left = _text_edge(block)
+    if len(steps) < 2 or left is None:
+        return text
+    depth = sum(1 for step in steps if left - step > INDENT_TOL)
+    if depth <= 0:
+        return text
+    pad = " " * (INDENT_SPACES * depth)
+    return "\n".join(pad + line for line in text.split("\n"))
+
+
+def _gap(spacing: dict[int, float], at: int, top: bool) -> str:
+    """Whether the page leaves extra white above this block."""
+    return "loose" if (top and spacing.get(at, 0.0) > 0) else "tight"
+
+
 def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Rendered:
     """Render blocks for a chat window.
 
@@ -2363,10 +2434,26 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
         _stop_grid(every, left_origin, right_edge) if len(every) > 1 else None
     )
 
-    def walk(items: list[Block]) -> None:
+    # The page's own indents, as steps. A message has no ruler, so a position in
+    # points means nothing here -- but a document uses a handful of distinct
+    # left edges, and which step a block sits on is exactly what a reader sees.
+    # Reported 2026-08-13: the constitution's III.B.1.a clauses arrived flush
+    # against their own parent, so eleven sub-clauses and the heading over them
+    # all read as one flat list.
+    steps = _indent_steps(blocks)
+
+    # Where the page leaves extra white, so does this. Same measurement the
+    # document form makes, and for the same reason: a blank line between every
+    # block is not what the page draws -- the constitution sets its clauses on
+    # consecutive lines -- and emitting one everywhere doubles the document's
+    # own spacing on every paste.
+    spacing = _extra_space(blocks)
+
+    def walk(items: list[Block], top: bool = False) -> None:
         index = 0
         while index < len(items):
             b = items[index]
+            at = index
             index += 1
             if isinstance(b, (Divider, Picture)):
                 # Neither carries a character, and a chat window can hold
@@ -2386,11 +2473,11 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                 )
                 if aligned is not None:
                     body, cost = aligned
-                    parts.append((f"```\n{body}\n```", "table"))
+                    parts.append((f"```\n{body}\n```", "loose"))
                     added.append(cost + "`" * 6)
                 else:
                     body, cost = _stacked_table(rows, labelled)
-                    parts.append((body, "table"))
+                    parts.append((body, "loose"))
                     added.append(cost)
                     notes.append(
                         "a table was too wide to hold its columns in a chat "
@@ -2444,14 +2531,14 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                 aligned = _padded_table(rows, False)
                 if aligned is not None:
                     body, cost = aligned
-                    parts.append((f"```\n{body}\n```", "table"))
+                    parts.append((f"```\n{body}\n```", "loose"))
                     added.append(cost + "`" * 6)
                     continue
                 # Too wide to align: fall through and emit them as they were.
                 for r in run:
                     text, cost = _emphasised(r)
                     if text.strip():
-                        parts.append((text, r.kind))
+                        parts.append((_indented(text, steps, r), "tight"))
                         added.append(cost)
                 continue
 
@@ -2469,19 +2556,18 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                     # accident of how the producer stored it.
                     text = "• " + text.lstrip()
                     cost += "•"
-                parts.append((text, b.kind))
+                parts.append((_indented(text, steps, b), _gap(spacing, at, top)))
                 added.append(cost)
 
-    walk(blocks)
+    walk(blocks, top=True)
     if not parts:
         return Rendered(html="", text="", warnings=list(warnings or []))
 
     # Consecutive items of one list sit line under line; everything else gets a
     # blank line, the way a person typing the message would.
     text = parts[0][0]
-    for (previous, prev_kind), (current, kind) in zip(parts, parts[1:]):
-        tight = kind == "listitem" and prev_kind == "listitem"
-        text += ("\n" if tight else "\n\n") + current
+    for (previous, _), (current, kind) in zip(parts, parts[1:]):
+        text += ("\n\n" if kind == "loose" else "\n") + current
     # A page's own line endings leave trailing spaces all over a paste, and a
     # chat window shows them as a ragged right edge on every line.
     text = "\n".join(line.rstrip() for line in text.split("\n")).strip()
