@@ -397,9 +397,15 @@ def dependency_closure() -> dict[str, Path]:
         "    path = getattr(module, '__file__', None)\n"
         "    if not path or 'site-packages' not in path:\n"
         "        continue\n"
-        "    tail = path.split('site-packages/', 1)[1]\n"
+        # Report where the top-level package actually is, rather than trying to
+        # rebuild the path from its name. Splitting on "site-packages/" gives the
+        # directory *containing* site-packages, so the caller then looked for
+        # ".../lib/python3.11/AppKit" and the build died on the first package
+        # whose name it could not find as a bare module file beside the stdlib.
+        "    head, _, tail = path.partition('site-packages/')\n"
         "    top = tail.split('/')[0]\n"
-        "    found.setdefault(top.removesuffix('.py'), path.split('site-packages/')[0])\n"
+        "    source = head + 'site-packages/' + top\n"
+        "    found.setdefault(top.removesuffix('.py'), source)\n"
         "print(repr(found))\n"
     )
     result = subprocess.run(
@@ -412,8 +418,8 @@ def dependency_closure() -> dict[str, Path]:
         )
     found: dict[str, str] = eval(result.stdout.strip())  # noqa: S307 - our own repr
     return {
-        name: Path(root) / name
-        for name, root in sorted(found.items())
+        name: Path(source)
+        for name, source in sorted(found.items())
         if name not in NOT_A_DEPENDENCY
     }
 
