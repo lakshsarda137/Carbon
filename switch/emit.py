@@ -17,6 +17,7 @@ import re
 import statistics
 from dataclasses import dataclass, field
 
+from .config import SETTINGS
 from .model import Line, Run, fold, strip_foundry
 from .structure import (
     Block,
@@ -1988,7 +1989,7 @@ def render_grid(blocks: list[Block], warnings: list[str] | None = None) -> Rende
 # until someone sends one this is a guess (see the notes' rule about constants
 # standing in for measurements). Too small only costs a table its shape; too
 # large lets one wrap, which destroys the alignment the block exists for.
-MESSAGE_MAX_WIDTH = 60
+MESSAGE_MAX_WIDTH = SETTINGS.message_width
 
 # The characters WhatsApp reads as instructions. It has no escape, so one of
 # these already in the document will be eaten whatever we do; all that can be
@@ -2015,6 +2016,64 @@ def _display_width(text: str) -> int:
 def _pad(text: str, width: int, right: bool = False) -> str:
     gap = " " * max(0, width - _display_width(text))
     return (gap + text) if right else (text + gap)
+
+
+# No column is squeezed below this. Narrower than about this and a column of
+# ordinary words breaks mid-word on every line, which is worse than not being a
+# table at all.
+MIN_COLUMN = 8
+
+
+def _fit_widths(natural: list[int], available: int) -> list[int] | None:
+    """Column widths that fit `available` cells, or None if they cannot.
+
+    The first version of this simply refused a table wider than the budget,
+    which is why a course schedule with one long lesson column arrived as a list
+    of labelled stacks instead of a table -- the columns were fine, one of them
+    was merely verbose. Text wraps; that is what makes a column narrow rather
+    than impossible. So the widest column gives up a cell at a time until the
+    row fits, and only a table that cannot fit even at `MIN_COLUMN` each gives
+    up being a table.
+    """
+    widths = list(natural)
+    if sum(widths) <= available:
+        return widths
+    if len(widths) * MIN_COLUMN > available:
+        return None
+    while sum(widths) > available:
+        widest = max(range(len(widths)), key=lambda i: widths[i])
+        if widths[widest] <= MIN_COLUMN:
+            return None
+        widths[widest] -= 1
+    return widths
+
+
+def _wrap(text: str, width: int) -> list[str]:
+    """`text` broken onto lines of at most `width` cells, on word boundaries."""
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        trial = f"{current} {word}" if current else word
+        if not current or _display_width(trial) <= width:
+            current = trial
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+
+    # A single word longer than its column has nowhere to break, so it is cut.
+    # Rare, and better than one line running past the edge and taking the whole
+    # table's alignment with it.
+    out: list[str] = []
+    for line in lines:
+        while _display_width(line) > width:
+            out.append(line[:width])
+            line = line[width:]
+        out.append(line)
+    return out
 
 
 def _emphasised(para: Paragraph) -> tuple[str, str]:
@@ -2067,20 +2126,34 @@ def _emphasised(para: Paragraph) -> tuple[str, str]:
 
 
 def _message_rows(table: Table) -> list[list[str]]:
-    """A table's cells as plain strings, one list per row.
+    """A table's cells, one list per row, each cell keeping the page's own lines.
 
-    A tab inside a cell is a stop the page set within that cell; here it would
-    push everything after it out of the column, so it becomes a space. Newlines
-    likewise: a padded row is one line by construction.
+    Deliberately *not* reflowed, which is the opposite of what the document form
+    does, and for a reason. A document destination has a width of its own, so a
+    line break that exists only because of the source page width has to go
+    (FR-13). A fixed-width block has no width of its own -- it is a picture of
+    the page -- so the page's line breaks are the truth in it.
+
+    That matters here more than it sounds. The STAT 310 schedule draws one
+    horizontal rule per *week* and puts two days inside each cell, so a cell
+    holds "M (Jan 12)" and "W (Jan 14)" as two lines. Flattened to one string
+    and wrapped to the column, it broke as "M (Jan 12) W" / "(Jan 14)" -- a
+    split the page never made, in a table whose whole point is that the columns
+    line up with the source.
     """
-    from .structure import join_lines
-
     rows = []
     for row in table.cells:
-        rows.append([
-            " ".join(join_lines(cell).split()) for cell in row
-        ])
+        cells = []
+        for cell in row:
+            lines = [" ".join(line.text.split()) for line in cell]
+            cells.append("\n".join(line for line in lines if line))
+        rows.append(cells)
     return rows
+
+
+def _flat(cell: str) -> str:
+    """A cell on one line, for the decisions that are about its content."""
+    return " ".join(cell.split())
 
 
 def _padded_table(rows: list[list[str]], labelled: bool) -> tuple[str, str] | None:
@@ -2094,20 +2167,43 @@ def _padded_table(rows: list[list[str]], labelled: bool) -> tuple[str, str] | No
     if columns < 2:
         return None
     grid = [list(r) + [""] * (columns - len(r)) for r in rows]
-    widths = [
-        max(_display_width(row[c]) for row in grid) for c in range(columns)
+    natural = [
+        max(
+            max((_display_width(seg) for seg in row[c].split("\n")), default=0)
+            for row in grid
+        )
+        for c in range(columns)
     ]
     # Three cells per gap: a space, the pipe, a space.
-    if sum(widths) + 3 * (columns - 1) > MESSAGE_MAX_WIDTH:
+    widths = _fit_widths(natural, MESSAGE_MAX_WIDTH - 3 * (columns - 1))
+    if widths is None:
         return None
 
     body = [_numeric(grid, c, 1 if labelled else 0) for c in range(columns)]
     lines, added = [], []
     for index, row in enumerate(grid):
-        lines.append(
-            " | ".join(_pad(row[c], widths[c], body[c]) for c in range(columns)).rstrip()
-        )
-        added.append("|" * (columns - 1))
+        # A cell too long for its column runs on underneath itself, the way the
+        # page ran it on to a second line inside the same drawn cell.
+        wrapped = [
+            [
+                piece
+                for segment in row[c].split("\n")
+                for piece in _wrap(segment, widths[c])
+            ]
+            for c in range(columns)
+        ]
+        for offset in range(max(len(w) for w in wrapped)):
+            lines.append(
+                " | ".join(
+                    _pad(
+                        wrapped[c][offset] if offset < len(wrapped[c]) else "",
+                        widths[c],
+                        body[c] and offset == 0,
+                    )
+                    for c in range(columns)
+                ).rstrip()
+            )
+            added.append("|" * (columns - 1))
         if labelled and index == 0:
             # A ruled-off header is the one piece of a drawn table that survives
             # into characters, and it is what makes the block read as a table
@@ -2143,7 +2239,7 @@ def _looks_like_labels(rows: list[list[str]], header_rows: int) -> bool:
     """
     if not header_rows or not rows:
         return False
-    filled = [c.strip() for c in rows[0] if c.strip()]
+    filled = [_flat(c) for c in rows[0] if c.strip()]
     return len(filled) >= 2 and all(len(c) <= LABEL_MAX_CHARS for c in filled)
 
 
@@ -2155,7 +2251,7 @@ def _numeric(grid: list[list[str]], column: int, header_rows: int) -> bool:
     """
     seen = False
     for row in grid[header_rows:]:
-        cell = row[column].strip()
+        cell = _flat(row[column])
         if not cell:
             continue
         if not _NUMERIC.match(cell):
@@ -2187,16 +2283,17 @@ def _stacked_table(rows: list[list[str]], labelled: bool) -> tuple[str, str]:
         # happen to be filled -- and on a wide table most are not, so a header
         # can vanish entirely. The content check caught exactly that: 207
         # characters dropped from a timetable whose cells are mostly empty.
-        heading = [c for c in labels if c.strip()]
+        heading = [_flat(c) for c in labels if c.strip()]
         if heading:
             out.append(" | ".join(heading))
             added.append("|" * (len(heading) - 1))
     for row in body:
         entry = []
-        for index, cell in enumerate(row):
-            if not cell.strip():
+        for index, raw in enumerate(row):
+            cell = _flat(raw)
+            if not cell:
                 continue
-            label = labels[index] if index < len(labels) else ""
+            label = _flat(labels[index]) if index < len(labels) else ""
             if label:
                 entry.append(f"{label}: {cell}")
                 added.append(label + ":")

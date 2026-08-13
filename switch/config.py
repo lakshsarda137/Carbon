@@ -68,6 +68,11 @@ class Settings:
         # How many recent copies the menu bar item offers. See `history.py`:
         # kept in memory, and only for captures the user asked for.
         self.history = _int("SWITCH_HISTORY", 15)
+        # How wide a padded table may be in the message form. The width at
+        # which WhatsApp's own bubble wraps a same-width-character block has
+        # never been measured; overridable so it can be tuned by sending one
+        # message rather than by editing code.
+        self.message_width = _int("SWITCH_MESSAGE_WIDTH", 60)
 
     @property
     def can_infer(self) -> bool:

@@ -2632,9 +2632,45 @@ def case_message_profile():
     # the header may only become a label when it looks like one.
     from switch.emit import _looks_like_labels, _message_rows, _padded_table
 
-    wide = [["a" * 30, "b" * 30, "c" * 30]] * 3
-    checks.append(("a table too wide to align is refused",
-                   _padded_table(wide, False) is None))
+    # A verbose column is narrow, not impossible: it wraps. Refusing it is what
+    # sent the STAT 310 course schedule to WhatsApp as a list of labelled stacks
+    # when its four columns would have held perfectly well.
+    wide = [["a bb ccc dddd " * 4, "e ff ggg " * 4, "h ii jjj " * 4]] * 3
+    wrapped = _padded_table(wide, False)
+    checks.append(("a verbose column wraps rather than losing the table",
+                   wrapped is not None))
+    if wrapped:
+        widest = max(len(l) for l in wrapped[0].split("\n"))
+        checks.append((f"and it still fits the width ({widest})",
+                       widest <= MESSAGE_MAX_WIDTH))
+    # What genuinely cannot be held is too many columns: there is no width left
+    # to wrap into.
+    # Twelve columns of one character each still fit, and should: what cannot
+    # be held is many columns each needing room.
+    checks.append(("many narrow columns are still a table",
+                   _padded_table([["x"] * 12] * 3, False) is not None))
+    checks.append(("many wide columns are refused",
+                   _padded_table([["a word or two"] * 12] * 3, False) is None))
+
+    # The page's own line breaks inside a cell are kept, because a fixed-width
+    # block has no width of its own to reflow to.
+    from switch.emit import _message_rows
+
+    schedule = DOWNLOADS / "STAT 310 Syllabus Spring 2026.pdf"
+    if schedule.exists():
+        s = process(capture_page(schedule, 7), profile="message")
+        block = re.search(r"```\n(.*?)\n```", s.rendered.text, re.S)
+        checks.append(("the course schedule is a table", block is not None))
+        if block:
+            rows = block.group(1).split("\n")
+            # Two days per week, on their own lines, as the page draws them --
+            # flattened and re-wrapped they broke as "M (Jan 12) W" / "(Jan 14)".
+            checks.append(("a cell keeps the page's own lines",
+                           any(r.strip().startswith("| W (Jan 14)")
+                               or "| W (Jan 14)" in r for r in rows)))
+            checks.append(("no line runs past the width",
+                           max(len(r) for r in rows) <= MESSAGE_MAX_WIDTH))
+            checks.append(("the schedule holds together", s.integrity_ok))
     sentences = [["Paper 1 Paper 2 Listening Paper 2 Reading Paper-3 Home", "x"], ["y", "z"]]
     checks.append(("a first row of sentences is not read as headings",
                    not _looks_like_labels(sentences, 1)))

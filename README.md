@@ -48,11 +48,21 @@ columns is rewritten as one small stack per row rather than squeezed until it
 wraps. **Only plain text is put on the clipboard** — offering a rich form beside
 it would invite the destination to use that instead and throw all of this away.
 
-Two things about this are **unverified**, because they need WhatsApp and a human:
-whether it preserves the spacing inside such a block, and how wide a block can be
-before its own bubble wraps one (`MESSAGE_MAX_WIDTH`, currently 60, is a guess).
-One message settles both. And this is a WhatsApp feature specifically: iMessage
-has no same-width face, so the columns there will not line up.
+A column too verbose for the width **wraps inside its column** rather than
+costing the table its shape, and a cell keeps the line breaks the page drew in
+it — so a schedule with two days per cell arrives with those two days on their
+own lines, under each other, as on the page.
+
+How wide a block can be before WhatsApp's own bubble wraps it has never been
+measured. It defaults to 60 characters; widen it by sending yourself one message
+and, if there is room to spare, raising it:
+
+```bash
+SWITCH_MESSAGE_WIDTH=76 ./switchd
+```
+
+This is a WhatsApp feature specifically: iMessage has no same-width face, so
+columns there will not line up.
 
 ### The last few copies
 
