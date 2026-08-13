@@ -2553,6 +2553,106 @@ def case_block_wide_column():
     ]
 
 
+def case_message_profile():
+    """The same selection composed for a chat window.
+
+    A chat window has no typeface, no colour, no indent and no table. What it
+    does have is a face in which every character is the same width, reachable
+    between triple backticks -- so a table can be rebuilt out of padding and
+    pipes, and that is the only reason this profile exists at all.
+
+    The assertion that matters is the third: the pipes must land on the *same
+    character position* on every line of the block. Checking that a pipe exists
+    would pass on a table whose columns are ragged, which is the whole defect
+    this form can have.
+    """
+    if not TRANSCRIPT.exists():
+        return [("transcripts present", True)]
+    from collections import Counter
+
+    from switch.emit import MESSAGE_MAX_WIDTH
+    from switch.model import fold
+
+    # Through the daemon, since a profile that never reaches a hotkey is not a
+    # profile. Its key is the one thing the user actually presses.
+    from switch import daemon as daemon_mod
+
+    assert daemon_mod.PROFILE_FOR_KEY[daemon_mod.KEY_W] == "message"
+    log = daemon_mod.Log(Path("/dev/null"), echo=False)
+    fixed = capture_page(TRANSCRIPT, 0)
+    original = daemon_mod.capture
+    daemon_mod.capture = lambda *a, **k: fixed
+    try:
+        through_daemon, _, _ = daemon_mod.run_capture(False, log, "message")
+    finally:
+        daemon_mod.capture = original
+
+    r = through_daemon
+    text = r.rendered.text
+    checks = [("the content check holds", r.integrity_ok)]
+
+    # Nothing rich is offered. A chat client that read an HTML form would take
+    # it and discard every one of the decisions below.
+    checks.append(("no rich form is offered", r.rendered.html == ""))
+
+    blocks = re.findall(r"```\n(.*?)\n```", text, re.S)
+    checks.append((f"the table is fenced for a same-width face ({len(blocks)} block(s))",
+                   len(blocks) == 1))
+    if blocks:
+        rows = [line for line in blocks[0].split("\n") if line.strip()]
+        positions = {tuple(i for i, c in enumerate(row) if c == "|") for row in rows
+                     if "|" in row}
+        checks.append((f"every pipe lands on one column ({len(rows)} rows)",
+                       len(positions) == 1 and len(next(iter(positions))) == 2))
+        # A ruled-off header, and the figures against their right edge -- the
+        # two things that make it read as a table rather than as lines that
+        # happen to line up.
+        checks.append(("the header is ruled off", any(set(r) <= set("-+") for r in rows)))
+        numbered = [r for r in rows if r.lstrip().startswith(("1 |", "10 |"))]
+        checks.append(("the number column is set against its right edge",
+                       any(r.startswith("  ") for r in numbered)))
+        checks.append((f"no line is wider than {MESSAGE_MAX_WIDTH}",
+                       max(len(r) for r in rows) <= MESSAGE_MAX_WIDTH))
+
+    # Emphasis is characters here, not style, and the markers have to touch the
+    # word or WhatsApp reads them as literal asterisks.
+    marked = re.findall(r"\*([^*\n]+)\*", text)
+    checks.append((f"bold is written as characters ({len(marked)} span(s))",
+                   bool(marked) and all(m == m.strip() for m in marked)))
+    checks.append(("no bullet is wrapped in emphasis", "*•*" not in text))
+
+    # SR-1 over the one representation that ships: every character of the
+    # selection is present, and everything this form added is enumerated.
+    want = Counter(fold(fixed.text)) + Counter(fold(r.rendered.added_markers))
+    got = Counter(fold(text))
+    checks.append(("nothing is dropped", not (want - got)))
+    checks.append(("nothing arrives undeclared", not (got - want)))
+
+    # A table too wide to align gives up its shape, not its readability -- and
+    # the header may only become a label when it looks like one.
+    from switch.emit import _looks_like_labels, _message_rows, _padded_table
+
+    wide = [["a" * 30, "b" * 30, "c" * 30]] * 3
+    checks.append(("a table too wide to align is refused",
+                   _padded_table(wide, False) is None))
+    sentences = [["Paper 1 Paper 2 Listening Paper 2 Reading Paper-3 Home", "x"], ["y", "z"]]
+    checks.append(("a first row of sentences is not read as headings",
+                   not _looks_like_labels(sentences, 1)))
+    checks.append(("a first row of short words is",
+                   _looks_like_labels([["S.No", "Subject", "Grade"], ["1", "a", "b"]], 1)))
+
+    # A partial drag: whether a bullet was stored with its item is an accident
+    # of the producer, so it must not decide whether the item keeps one.
+    resume = newest_resume("EDUCATION", "Multivariable")
+    if resume:
+        p = process(capture_between(resume, 0, "EDUCATION", "Multivariable"),
+                    profile="message")
+        items = [l for l in p.rendered.text.split("\n") if l.startswith("• ")]
+        checks.append((f"a partial drag keeps every bullet ({len(items)})", len(items) == 2))
+        checks.append(("the partial selection also holds", p.integrity_ok))
+    return checks
+
+
 CASES = [
     ("cell typography", case_cell_typography),
     ("block wide column", case_block_wide_column),
@@ -2570,6 +2670,7 @@ CASES = [
     ("side by side blocks", case_side_by_side_blocks),
     ("page border lattice", case_page_border_lattice),
     ("spreadsheet profile", case_spreadsheet_profile),
+    ("message profile", case_message_profile),
     ("banded table", case_banded_table),
     ("cells hold documents", case_table_cells),
     ("ordered list", case_ordered_list),

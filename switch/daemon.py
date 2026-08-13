@@ -38,7 +38,8 @@ from .pipeline import Result, process
 # modifiers stay in the fingers and the destination is the thing you choose.
 KEY_C = 8   # document
 KEY_S = 1   # spreadsheet
-PROFILE_FOR_KEY = {KEY_C: "document", KEY_S: "spreadsheet"}
+KEY_W = 13  # a chat window
+PROFILE_FOR_KEY = {KEY_C: "document", KEY_S: "spreadsheet", KEY_W: "message"}
 WANTED = Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskShift
 CONSIDERED = (
     WANTED | Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskControl
@@ -346,7 +347,7 @@ class Daemon:
             self.log(f"  ! no menu bar item: {exc!r}")
 
         self.log(
-            f"ready — ⌥⇧C for a document, ⌥⇧S for a spreadsheet"
+            f"ready — ⌥⇧C document, ⌥⇧S spreadsheet, ⌥⇧W message"
             f"  (inference {'on' if self.allow_inference else 'off'}, "
             f"model {SETTINGS.model if self.allow_inference else '-'}, "
             f"history {self.history.limit or 'off'})"
@@ -394,11 +395,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=("document", "spreadsheet"),
+        choices=("document", "spreadsheet", "message"),
         default="document",
         help=(
             "what to optimise the copy for. A document keeps headings, lists "
-            "and tables; a spreadsheet gets one row per line and no blank rows."
+            "and tables; a spreadsheet gets one row per line and no blank rows; "
+            "a message is plain text with WhatsApp's own emphasis marks and "
+            "tables padded into columns."
         ),
     )
     parser.add_argument(

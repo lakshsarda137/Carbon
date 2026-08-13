@@ -1953,6 +1953,354 @@ def render_grid(blocks: list[Block], warnings: list[str] | None = None) -> Rende
 
 
 # ---------------------------------------------------------------------------
+# The message form
+#
+# A chat window is not a poor word processor; it is a different medium. It has
+# no typeface, no colour, no indent and no table, and the two representations a
+# rich destination reaches for are worse than useless here -- WhatsApp reads
+# plain text and interprets a handful of characters *in* that text as
+# formatting instructions. So this form composes the formatting itself, out of
+# characters, and ships nothing else. Offering an HTML form beside it would
+# invite the destination to use that instead and discard everything below.
+#
+# What each thing costs:
+#
+#   bold, italic, strikethrough   native, via `*x*` `_x_` `~x~`
+#   underline                     does not exist in WhatsApp. Dropped.
+#   typeface, size, colour        do not exist. Dropped, and rightly.
+#   a table                       no native form, but a workaround: WhatsApp
+#                                 renders text between triple backticks in a
+#                                 face where every character is the same width,
+#                                 so padding with spaces lines columns up
+#                                 exactly. This is the whole trick, and it is
+#                                 also why the same output is wrong for
+#                                 iMessage, which has no such face.
+#
+# Every character this form adds -- a pipe, a backtick, an emphasis marker, a
+# repeated label -- is enumerated in `added_markers`, which is what lets the
+# content check still hold over a form that writes characters the document
+# never contained.
+# ---------------------------------------------------------------------------
+
+# How wide a padded table may be before it is reshaped instead. UNMEASURED: it
+# is the width at which WhatsApp's own bubble wraps a same-width-character
+# block on a Mac, which cannot be read from here -- one message settles it, and
+# until someone sends one this is a guess (see the notes' rule about constants
+# standing in for measurements). Too small only costs a table its shape; too
+# large lets one wrap, which destroys the alignment the block exists for.
+MESSAGE_MAX_WIDTH = 60
+
+# The characters WhatsApp reads as instructions. It has no escape, so one of
+# these already in the document will be eaten whatever we do; all that can be
+# done is say so (SR-2).
+MESSAGE_SPECIAL = "*_~`"
+
+_NUMERIC = re.compile(r"^[-+(]?[\d][\d.,:/%+-]*\)?[%]?$")
+
+
+def _display_width(text: str) -> int:
+    """How many character cells `text` occupies in a same-width face.
+
+    Not `len`: a CJK character occupies two cells, and padding computed from the
+    character count leaves a column visibly out of step for the rest of the
+    table.
+    """
+    import unicodedata
+
+    return sum(
+        2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in text
+    )
+
+
+def _pad(text: str, width: int, right: bool = False) -> str:
+    gap = " " * max(0, width - _display_width(text))
+    return (gap + text) if right else (text + gap)
+
+
+def _emphasised(para: Paragraph) -> tuple[str, str]:
+    """A paragraph's text with WhatsApp's own emphasis markers, and what they cost.
+
+    The markers must touch the text they mark -- `* bold *` is three literal
+    characters and no emphasis -- so a run's leading and trailing spaces are
+    left outside them.
+    """
+    pieces: list[tuple[str, bool, bool]] = []
+    for index, line in enumerate(para.lines):
+        if index:
+            gap = line_separator(para.lines[index - 1], line)
+            if gap == "\t":
+                # A tab is a position, and a chat window has none to offer -- it
+                # would advance to whatever the client happens to do with one.
+                # A space is the honest reading of "these are set apart", and
+                # being whitespace it costs the content check nothing.
+                gap = " "
+            if gap:
+                pieces.append((gap, False, False))
+        for run in line.runs:
+            pieces.append((run.text, run.bold, run.italic))
+
+    # Adjacent pieces of the same emphasis are one span: marking each run
+    # separately would put a marker between two halves of one bold phrase.
+    merged: list[tuple[str, bool, bool]] = []
+    for text, bold, italic in pieces:
+        if merged and merged[-1][1] == bold and merged[-1][2] == italic:
+            merged[-1] = (merged[-1][0] + text, bold, italic)
+        else:
+            merged.append((text, bold, italic))
+
+    out, added = [], []
+    for text, bold, italic in merged:
+        core = text.strip()
+        # A list marker is routinely set in the same weight as its item, and
+        # "*•*" is both ugly and, sitting at the start of a line, something
+        # WhatsApp may try to read as an instruction. Emphasis needs something
+        # to emphasise: a span of punctuation is not it.
+        if not core or not (bold or italic) or not any(c.isalnum() for c in core):
+            out.append(text)
+            continue
+        lead = text[: len(text) - len(text.lstrip())]
+        trail = text[len(text.rstrip()) :]
+        marks = ("*" if bold else "") + ("_" if italic else "")
+        out.append(lead + marks + core + marks[::-1] + trail)
+        added.append(marks * 2)
+    return "".join(out), "".join(added)
+
+
+def _message_rows(table: Table) -> list[list[str]]:
+    """A table's cells as plain strings, one list per row.
+
+    A tab inside a cell is a stop the page set within that cell; here it would
+    push everything after it out of the column, so it becomes a space. Newlines
+    likewise: a padded row is one line by construction.
+    """
+    from .structure import join_lines
+
+    rows = []
+    for row in table.cells:
+        rows.append([
+            " ".join(join_lines(cell).split()) for cell in row
+        ])
+    return rows
+
+
+def _padded_table(rows: list[list[str]], labelled: bool) -> tuple[str, str] | None:
+    """Rows as an aligned block, or None if it would be too wide to hold.
+
+    Returns the block and the characters it added. The block is fenced by the
+    caller, since the decision to fence at all belongs with the decision to use
+    this form rather than the other one.
+    """
+    columns = max((len(r) for r in rows), default=0)
+    if columns < 2:
+        return None
+    grid = [list(r) + [""] * (columns - len(r)) for r in rows]
+    widths = [
+        max(_display_width(row[c]) for row in grid) for c in range(columns)
+    ]
+    # Three cells per gap: a space, the pipe, a space.
+    if sum(widths) + 3 * (columns - 1) > MESSAGE_MAX_WIDTH:
+        return None
+
+    body = [_numeric(grid, c, 1 if labelled else 0) for c in range(columns)]
+    lines, added = [], []
+    for index, row in enumerate(grid):
+        lines.append(
+            " | ".join(_pad(row[c], widths[c], body[c]) for c in range(columns)).rstrip()
+        )
+        added.append("|" * (columns - 1))
+        if labelled and index == 0:
+            # A ruled-off header is the one piece of a drawn table that survives
+            # into characters, and it is what makes the block read as a table
+            # rather than as lines that happen to line up.
+            #
+            # The line itself is what gets declared, not a description of it: a
+            # count of "-" written out by hand missed the "+" at each junction
+            # and the content check caught it, which is the check working.
+            rule = "-+-".join("-" * widths[c] for c in range(columns))
+            lines.append(rule)
+            added.append(rule)
+    return "\n".join(lines), "".join(added)
+
+
+# A label is a word or two. Past this it is a sentence, and a row of sentences
+# is content that happens to be first.
+LABEL_MAX_CHARS = 24
+
+
+def _looks_like_labels(rows: list[list[str]], header_rows: int) -> bool:
+    """Whether a table's first row can be believed to be column headings.
+
+    `header_rows` cannot answer this on its own: `find_ruled_tables` sets it to
+    1 for *every* drawn table of more than one row, which is a default rather
+    than something the document states. Believed literally it relabelled a
+    landscape timetable with its own first row of content -- "Paper 1 Paper 2
+    Listening ...: Paper 1 Paper 2 (Listening) ..." -- which says nothing and
+    repeats a paragraph on every entry.
+
+    So the row has to look the part as well: two or more headings, each short
+    enough to be one. The transcripts' "S.No / Subject Name / Grade" passes; the
+    timetable's sixty-character cells do not.
+    """
+    if not header_rows or not rows:
+        return False
+    filled = [c.strip() for c in rows[0] if c.strip()]
+    return len(filled) >= 2 and all(len(c) <= LABEL_MAX_CHARS for c in filled)
+
+
+def _numeric(grid: list[list[str]], column: int, header_rows: int) -> bool:
+    """Whether a column holds figures, and so should sit against its right edge.
+
+    Judged on the body only: a header is a word above a column of numbers, and
+    counting it would make every numeric column ragged.
+    """
+    seen = False
+    for row in grid[header_rows:]:
+        cell = row[column].strip()
+        if not cell:
+            continue
+        if not _NUMERIC.match(cell):
+            return False
+        seen = True
+    return seen
+
+
+def _stacked_table(rows: list[list[str]], labelled: bool) -> tuple[str, str]:
+    """A table too wide to align, reshaped as one small stack per row.
+
+    Squeezing six columns into a width that holds four produces a wrapped mess
+    that is worse than plain sentences, so beyond that width the shape is given
+    up rather than the readability -- the same choice `render_grid` makes when a
+    document's shape does not suit its destination.
+
+    The header, where there is one, is repeated as the label of every row. That
+    *duplicates* characters the selection holds once, which the content check
+    would otherwise reject, so every repeat is enumerated in what this returns.
+    The check then still catches a drop or an invention here; what it can no
+    longer catch is a duplication, because this form declares one.
+    """
+    labels = rows[0] if labelled else []
+    body = rows[1:] if labelled else rows
+    out, added = [], []
+    if labels:
+        # The header stands once at the top before it starts being repeated as
+        # a label. Without this it appears only beside the body cells that
+        # happen to be filled -- and on a wide table most are not, so a header
+        # can vanish entirely. The content check caught exactly that: 207
+        # characters dropped from a timetable whose cells are mostly empty.
+        heading = [c for c in labels if c.strip()]
+        if heading:
+            out.append(" | ".join(heading))
+            added.append("|" * (len(heading) - 1))
+    for row in body:
+        entry = []
+        for index, cell in enumerate(row):
+            if not cell.strip():
+                continue
+            label = labels[index] if index < len(labels) else ""
+            if label:
+                entry.append(f"{label}: {cell}")
+                added.append(label + ":")
+            else:
+                entry.append(cell)
+        if entry:
+            out.append("\n".join(entry))
+    return "\n\n".join(out), "".join(added)
+
+
+def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Rendered:
+    """Render blocks for a chat window.
+
+    Plain text only, on purpose: see the note above this section.
+    """
+    if not blocks:
+        return Rendered(html="", text="", warnings=list(warnings or []))
+
+    parts: list[tuple[str, str]] = []  # (text, the kind of block it came from)
+    added: list[str] = []
+    notes: list[str] = []
+
+    def walk(items: list[Block]) -> None:
+        for b in items:
+            if isinstance(b, (Divider, Picture)):
+                # Neither carries a character, and a chat window can hold
+                # neither. Drawing a rule out of hyphens would be inventing one.
+                continue
+            if isinstance(b, BoxGrid):
+                for cell in sorted(b.cells, key=lambda c: (c.row, c.col)):
+                    walk(cell.blocks)
+                continue
+            if isinstance(b, Table):
+                rows = _message_rows(b)
+                if not any(any(c.strip() for c in row) for row in rows):
+                    continue
+                labelled = _looks_like_labels(rows, b.header_rows)
+                aligned = _padded_table(rows, labelled)
+                if aligned is not None:
+                    body, cost = aligned
+                    parts.append((f"```\n{body}\n```", "table"))
+                    added.append(cost + "`" * 6)
+                else:
+                    body, cost = _stacked_table(rows, labelled)
+                    parts.append((body, "table"))
+                    added.append(cost)
+                    notes.append(
+                        "a table was too wide to hold its columns in a chat "
+                        "window and was rewritten as one entry per row"
+                    )
+                continue
+            if isinstance(b, Paragraph):
+                text, cost = _emphasised(b)
+                if not text.strip():
+                    continue
+                if b.kind == "listitem" and b.drawn_marker:
+                    # The bullet exists only as drawn art, so there is nothing
+                    # in the text to carry it and no list markup here to draw
+                    # one. The plain form of the document profile invents the
+                    # same "•" for the same reason and declares it; a partial
+                    # drag over a résumé loses the second item's bullet
+                    # otherwise, because whether a marker was reported is an
+                    # accident of how the producer stored it.
+                    text = "• " + text.lstrip()
+                    cost += "•"
+                parts.append((text, b.kind))
+                added.append(cost)
+
+    walk(blocks)
+    if not parts:
+        return Rendered(html="", text="", warnings=list(warnings or []))
+
+    # Consecutive items of one list sit line under line; everything else gets a
+    # blank line, the way a person typing the message would.
+    text = parts[0][0]
+    for (previous, prev_kind), (current, kind) in zip(parts, parts[1:]):
+        tight = kind == "listitem" and prev_kind == "listitem"
+        text += ("\n" if tight else "\n\n") + current
+    # A page's own line endings leave trailing spaces all over a paste, and a
+    # chat window shows them as a ragged right edge on every line.
+    text = "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+    if any(c in text for c in MESSAGE_SPECIAL):
+        # Only worth saying when the document itself brought one: our own
+        # markers are always balanced and always intended.
+        document_specials = sum(
+            1 for c in "".join(p for p, _ in parts) if c in MESSAGE_SPECIAL
+        ) - sum(1 for c in "".join(added) if c in MESSAGE_SPECIAL)
+        if document_specials > 0:
+            notes.append(
+                f"{document_specials} character(s) of this selection are ones "
+                "WhatsApp reads as formatting instructions (* _ ~ `); it has no "
+                "way to be told otherwise, so they may not appear as written"
+            )
+
+    return Rendered(
+        html="",
+        text=text,
+        added_markers="".join(added),
+        warnings=list(warnings or []) + notes,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Content integrity (SR-1)
 # ---------------------------------------------------------------------------
 

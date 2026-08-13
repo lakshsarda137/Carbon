@@ -17,6 +17,7 @@ Then select in Preview and press one of:
 |---|---|---|
 | **⌥⇧C** | a document — Google Docs, Word, Gmail | headings, lists, tables, section rules |
 | **⌥⇧S** | a spreadsheet — Sheets, Excel | one row per line, cells split on tab stops, no blank rows |
+| **⌥⇧W** | a chat window — WhatsApp | plain text, `*bold*`, and tables padded into columns |
 
 Then paste with **⌘V**.
 
@@ -26,6 +27,32 @@ between blocks leaves every other row of a sheet empty.
 
 A *Tink* means a rich capture. A *Pop* means plain text only. A *Basso* means
 nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log`.
+
+### Pasting into WhatsApp
+
+A chat window has no typeface, no colour, no indent and no table. What it does
+have is a face where every character takes the same width, which WhatsApp will
+switch on for any text wrapped in three backticks — so a table can be rebuilt
+out of spaces and pipes and it lines up exactly:
+
+```
+S.No | Subject Name              | Grade
+-----+---------------------------+------
+   1 | English Language          | A*
+   2 | Hindi                     | A*
+```
+
+Bold and italic become WhatsApp's own `*x*` and `_x_`. Underline, colour and
+typeface do not exist there and are dropped. A table too wide to hold its
+columns is rewritten as one small stack per row rather than squeezed until it
+wraps. **Only plain text is put on the clipboard** — offering a rich form beside
+it would invite the destination to use that instead and throw all of this away.
+
+Two things about this are **unverified**, because they need WhatsApp and a human:
+whether it preserves the spacing inside such a block, and how wide a block can be
+before its own bubble wraps one (`MESSAGE_MAX_WIDTH`, currently 60, is a guess).
+One message settles both. And this is a WhatsApp feature specifically: iMessage
+has no same-width face, so the columns there will not line up.
 
 ### The last few copies
 

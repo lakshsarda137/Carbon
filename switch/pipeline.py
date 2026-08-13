@@ -23,6 +23,7 @@ from .emit import (
     Shading,
     render,
     render_grid,
+    render_message,
     verify,
     verify_runs,
     verify_text,
@@ -937,12 +938,16 @@ def process(
             f"the file ({len(fold(cap.text))} vs {len(fold(raw_captured))} chars)"
         )
 
-    rendered = (
-        render_grid(blocks, warnings)
-        if profile == "spreadsheet"
-        else render(blocks, warnings, shading)
-    )
-    ok, message = verify(rendered, captured_text)
+    if profile == "spreadsheet":
+        rendered = render_grid(blocks, warnings)
+    elif profile == "message":
+        rendered = render_message(blocks, warnings)
+    else:
+        rendered = render(blocks, warnings, shading)
+    # A form with no rich representation has nothing for the first check to
+    # read; the plain check below is the whole of SR-1 there, which is why the
+    # message form enumerates every character it adds.
+    ok, message = verify(rendered, captured_text) if rendered.html else (True, "")
     if ok:
         ok, message = verify_text(rendered, captured_text)
     if ok:
