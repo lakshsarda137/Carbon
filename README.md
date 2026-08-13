@@ -57,13 +57,17 @@ costing the table its shape, and a cell keeps the line breaks the page drew in
 it — so a schedule with two days per cell arrives with those two days on their
 own lines, under each other, as on the page.
 
-How wide a block can be before WhatsApp's own bubble wraps it has never been
-measured. It defaults to 60 characters; widen it by sending yourself one message
-and, if there is room to spare, raising it:
+Measured 2026-08-13 by sending a ruler inside such a block: WhatsApp on a Mac
+wraps after **90 characters**, so the default is 88. That is the bubble's
+maximum and it scales with the window, so a much narrower window wants a lower
+value:
 
 ```bash
-SWITCH_MESSAGE_WIDTH=76 ./switchd
+SWITCH_MESSAGE_WIDTH=70 ./switchd
 ```
+
+Being under costs a table some height. Being over costs it its alignment, which
+is the only thing the block is for.
 
 This is a WhatsApp feature specifically: iMessage has no same-width face, so
 columns there will not line up.
