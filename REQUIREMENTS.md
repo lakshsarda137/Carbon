@@ -314,6 +314,14 @@ can achieve and must be treated as fixed inputs.
   richest one it understands.
 - **FR-20** The system must be able to report, for a given capture, what fidelity
   is achievable at a given destination and what will be lost.
+- **FR-40** The N most recent published outputs must remain available for
+  re-placement on the clipboard, since the platform keeps no history of its own
+  and a capture is expensive to repeat. What is retained is the published output
+  itself, in the representations already written — never the capture, the source
+  document or its text — so a replay is identical to the paste it repeats and
+  needs no second reconstruction. Retention is in memory, for the session, and
+  covers only user-initiated captures; nothing observes the clipboard (NG3), and
+  no document is stored (NG1).
 
 ### 6.4 Inference (where deterministic methods are insufficient)
 

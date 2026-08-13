@@ -27,6 +27,20 @@ between blocks leaves every other row of a sheet empty.
 A *Tink* means a rich capture. A *Pop* means plain text only. A *Basso* means
 nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log`.
 
+### The last few copies
+
+macOS keeps no clipboard history, so the copy before this one is gone — and here
+that costs a walk back to the document and another second of work. The menu bar
+item keeps the **15 most recent** captures (`--history N`, or `SWITCH_HISTORY`;
+0 turns it off). Pick one — the first nine answer to a bare digit while the menu
+is open — and press **⌘V**. A menu hands key focus back to whatever was in front,
+so the caret is still where you left it.
+
+What is stored is the finished copy, not the document: the same three things the
+pasteboard was given, so a replay is byte-identical to the paste it repeats. It
+lives in memory and dies with the daemon, and only captures you asked for go into
+it — nothing watches the clipboard (NG3).
+
 Add `--allow-inference` only when you want a model consulted about regions the
 geometry cannot decide. It is off by default and nothing leaves the machine
 without it — and it is not free: measured 2026-08-10, two calls on one page cost

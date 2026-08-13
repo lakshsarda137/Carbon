@@ -13,18 +13,25 @@ from __future__ import annotations
 
 import argparse
 import queue
+import signal
 import sys
 import threading
 import time
 from pathlib import Path
 
 import Quartz
-from AppKit import NSSound
+from AppKit import (
+    NSApplication,
+    NSApplicationActivationPolicyAccessory,
+    NSSound,
+)
 
 from . import capture as capture_mod
 from . import clipboard
 from .capture import capture
 from .config import SETTINGS
+from .history import Entry, History
+from .menu import MenuBar
 from .pipeline import Result, process
 
 # Virtual key codes. The two hotkeys differ only in the letter, so the
@@ -131,8 +138,13 @@ def wait_for_modifiers_clear(timeout: float = 0.8) -> bool:
 
 def run_capture(
     allow_inference: bool, log: Log, profile: str = "document"
-) -> tuple[Result, list]:
-    """Borrow the pasteboard, capture, reconstruct, and return the result."""
+) -> tuple[Result, list, str]:
+    """Borrow the pasteboard, capture, reconstruct, and return the result.
+
+    The third value is what to call the source in the recent-copies menu: the
+    document if there is one, the application otherwise. It is read here because
+    this is the last place that holds the capture itself.
+    """
     saved = clipboard.snapshot()
     original_synthetic = capture_mod.synthetic_copy
 
@@ -147,16 +159,29 @@ def run_capture(
             f"  source: {cap.app_name or 'unknown'}"
             + (f" -> {cap.document.name}" if cap.document else " (no file)")
         )
+        source = (cap.document.name if cap.document else cap.app_name) or "unknown"
         return (
             process(cap, allow_inference=allow_inference, profile=profile),
             saved,
+            source,
         )
     finally:
         capture_mod.synthetic_copy = original_synthetic
 
 
-def publish(result: Result, saved: list, log: Log) -> None:
-    """Write every representation, on the main thread."""
+def publish(
+    result: Result,
+    saved: list,
+    log: Log,
+    history: History | None = None,
+    source: str = "",
+) -> None:
+    """Write every representation, on the main thread.
+
+    What goes into the history is what went onto the pasteboard, byte for byte
+    -- including the RTF built here, which is the one representation that costs
+    anything to make and the one AppKit will only make on the main thread.
+    """
     r = result.rendered
     if not r.text.strip():
         clipboard.restore(saved)
@@ -164,6 +189,8 @@ def publish(result: Result, saved: list, log: Log) -> None:
         return
     rtf = clipboard.rtf_from_html(r.rtf_html or r.html) if r.html else None
     clipboard.write(r.html, r.text, rtf)
+    if history is not None:
+        history.add(Entry(html=r.html, text=r.text, rtf=rtf, source=source))
     chime("Tink" if r.html else "Pop")
 
 
@@ -173,12 +200,16 @@ def publish(result: Result, saved: list, log: Log) -> None:
 
 
 class Daemon:
-    def __init__(self, allow_inference: bool, log: Log):
+    def __init__(self, allow_inference: bool, log: Log, history_limit: int | None = None):
         self.allow_inference = allow_inference
         self.log = log
         self.results: queue.Queue = queue.Queue()
         self.busy = threading.Lock()
         self.tap = None
+        self.history = History(
+            SETTINGS.history if history_limit is None else history_limit
+        )
+        self.menu = MenuBar(self.history, self.replay, log)
 
     # -- worker ------------------------------------------------------------
 
@@ -188,8 +219,10 @@ class Daemon:
             return
         try:
             self.log(f"hotkey ({profile})")
-            result, saved = run_capture(self.allow_inference, self.log, profile)
-            self.results.put((result, saved))
+            result, saved, source = run_capture(
+                self.allow_inference, self.log, profile
+            )
+            self.results.put((result, saved, source))
         except Exception as exc:  # never let a failure kill the daemon
             self.log(f"  ! capture failed: {exc!r}")
         finally:
@@ -200,14 +233,29 @@ class Daemon:
     def drain(self) -> None:
         while True:
             try:
-                result, saved = self.results.get_nowait()
+                result, saved, source = self.results.get_nowait()
             except queue.Empty:
                 return
             try:
-                publish(result, saved, self.log)
+                publish(result, saved, self.log, self.history, source)
                 report(self.log, result)
+                self.menu.refresh()
             except Exception as exc:
                 self.log(f"  ! publish failed: {exc!r}")
+
+    def replay(self, entry: Entry) -> None:
+        """Put an earlier copy back, exactly as it was published the first time.
+
+        No re-rendering: this is the same three representations the pasteboard
+        was given then, so a replay cannot differ from the paste it repeats.
+        """
+        try:
+            clipboard.write(entry.html, entry.text, entry.rtf)
+            chime("Tink" if entry.html else "Pop")
+            self.log(f"  clipboard <- {entry.label}  ({entry.detail})")
+        except Exception as exc:
+            self.log(f"  ! could not write the clipboard: {exc!r}")
+            chime("Basso")
 
     # -- tap ---------------------------------------------------------------
 
@@ -250,6 +298,13 @@ class Daemon:
         return event
 
     def run(self) -> int:
+        # An accessory application: a menu bar item, no Dock icon and no entry
+        # in the app switcher. The bundle says the same thing in its Info.plist
+        # (`LSUIElement`); this covers a run straight from a terminal, where
+        # there is no Info.plist to say it.
+        app = NSApplication.sharedApplication()
+        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
         self.tap = Quartz.CGEventTapCreate(
             Quartz.kCGSessionEventTap,
             Quartz.kCGHeadInsertEventTap,
@@ -284,16 +339,33 @@ class Daemon:
             Quartz.kCFRunLoopCommonModes,
         )
 
+        try:
+            self.menu.install()
+        except Exception as exc:
+            # A missing menu is a lost convenience; the hotkey is the product.
+            self.log(f"  ! no menu bar item: {exc!r}")
+
         self.log(
             f"ready — ⌥⇧C for a document, ⌥⇧S for a spreadsheet"
             f"  (inference {'on' if self.allow_inference else 'off'}, "
-            f"model {SETTINGS.model if self.allow_inference else '-'})"
+            f"model {SETTINGS.model if self.allow_inference else '-'}, "
+            f"history {self.history.limit or 'off'})"
         )
         self.log(f"log: {self.log.path}")
+
+        # Ctrl-C from a terminal. The event loop below is Objective-C and blocks
+        # Python, so the interpreter only notices a signal when it next runs any
+        # bytecode -- which the 0.05s timer above guarantees it does.
+        signal.signal(signal.SIGINT, lambda *_: app.terminate_(None))
         try:
-            Quartz.CFRunLoopRun()
+            # Not CFRunLoopRun: a menu needs an application to dispatch its
+            # events. This drives the same main run loop, so the tap and the
+            # timer above are unaffected -- including while a menu is open,
+            # which is why both are registered in the common modes.
+            app.run()
         except KeyboardInterrupt:
-            self.log("stopped")
+            pass
+        self.log("stopped")
         return 0
 
 
@@ -329,6 +401,17 @@ def main(argv: list[str] | None = None) -> int:
             "and tables; a spreadsheet gets one row per line and no blank rows."
         ),
     )
+    parser.add_argument(
+        "--history",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "how many recent copies the menu bar keeps (default "
+            f"{SETTINGS.history}, 0 to keep none). Held in memory only, and "
+            "only for copies you asked for -- nothing watches the clipboard."
+        ),
+    )
     parser.add_argument("--quiet", action="store_true", help="log to file only")
     args = parser.parse_args(argv)
 
@@ -357,12 +440,14 @@ def main(argv: list[str] | None = None) -> int:
         args.allow_inference = False
 
     if args.once:
-        result, saved = run_capture(args.allow_inference, log, args.profile)
+        # No history here: one capture, one paste, and the process is gone
+        # before anything could be chosen from a menu.
+        result, saved, _source = run_capture(args.allow_inference, log, args.profile)
         publish(result, saved, log)
         report(log, result)
         return 0 if result.rendered.text.strip() else 1
 
-    return Daemon(args.allow_inference, log).run()
+    return Daemon(args.allow_inference, log, args.history).run()
 
 
 if __name__ == "__main__":

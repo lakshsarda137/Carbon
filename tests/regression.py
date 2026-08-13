@@ -461,8 +461,8 @@ def case_spreadsheet_profile():
     original_capture = daemon_mod.capture
     daemon_mod.capture = lambda *a, **k: fixed
     try:
-        through_daemon, _ = daemon_mod.run_capture(False, log, "spreadsheet")
-        doc_daemon, _ = daemon_mod.run_capture(False, log, "document")
+        through_daemon, _, _ = daemon_mod.run_capture(False, log, "spreadsheet")
+        doc_daemon, _, _ = daemon_mod.run_capture(False, log, "document")
     finally:
         daemon_mod.capture = original_capture
 

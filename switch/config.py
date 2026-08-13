@@ -65,6 +65,9 @@ class Settings:
         self.log_path = Path(
             os.environ.get("SWITCH_LOG", str(Path.home() / "Library/Logs/switch.log"))
         )
+        # How many recent copies the menu bar item offers. See `history.py`:
+        # kept in memory, and only for captures the user asked for.
+        self.history = _int("SWITCH_HISTORY", 15)
 
     @property
     def can_infer(self) -> bool:

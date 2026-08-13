@@ -116,6 +116,90 @@ def centred_paragraphs(attributed) -> int:
     return seen
 
 
+def history_checks(log) -> list[tuple[str, bool]]:
+    """The recent-copies list, through `publish()` and out through the menu.
+
+    The claim being tested is the one the whole feature rests on: an entry is
+    the bytes the pasteboard was given, so replaying it cannot differ from the
+    paste it repeats. Comparing our own strings to each other would prove
+    nothing -- the comparison has to be against what is on the real pasteboard
+    after the write, which is why this lives here and not beside `history.py`.
+    """
+    from switch.history import History
+    from switch.menu import MenuBar
+
+    pages = [(p, n) for _, p, n in DOCS[:2] if p is not None and p.exists()]
+    if len(pages) < 2:
+        return [("two documents are present to compare", False)]
+
+    history = History(15)
+    for path, pageno in pages:
+        daemon.publish(process(capture_page(path, pageno)), [], log, history, path.name)
+
+    checks = [
+        ("both copies are kept, newest first", len(history) == 2),
+        ("an entry names its source", history[0].source == pages[1][0].name),
+    ]
+
+    # An empty capture is restored, not published -- so it must not appear in a
+    # list of things that can be pasted.
+    from switch.capture import Capture
+
+    daemon.publish(process(Capture()), [], log, history, "nothing")
+    checks.append(("a failed capture is not kept", len(history) == 2))
+
+    # The same copy made twice is one entry moved to the front.
+    first, second = pages[0], pages[1]
+    daemon.publish(
+        process(capture_page(*first)), [], log, history, first[0].name
+    )
+    checks.append((
+        "the same copy twice is one entry, moved to the front",
+        len(history) == 2 and history[0].source == first[0].name,
+    ))
+
+    # The claim: replaying writes back exactly what the first paste received.
+    entry = history[1]
+    clipboard.write("", "something else entirely", None)
+    clipboard.write(entry.html, entry.text, entry.rtf)
+    pb = NSPasteboard.generalPasteboard()
+    back_html = pb.dataForType_(NSPasteboardTypeHTML)
+    back_rtf = pb.dataForType_(NSPasteboardTypeRTF)
+    checks += [
+        ("a replay restores the same html", bool(back_html)
+         and bytes(back_html) == entry.html.encode("utf-8")),
+        ("a replay restores the same rtf", bool(back_rtf)
+         and bytes(back_rtf) == entry.rtf),
+        ("a replay restores the same plain text",
+         pb.stringForType_(NSPasteboardTypeString) == entry.text),
+        ("the replayed copy carries typography at all",
+         len(entry.html) > 1000 and len(entry.rtf or b"") > 1000),
+    ]
+
+    # And out through the surface the user actually uses. The menu is built
+    # from the same list, so an entry that cannot be reached from it is not in
+    # the product however well it is stored.
+    chosen: list = []
+    bar = MenuBar(history, chosen.append, lambda _m: None)
+    bar.install()
+    menu = bar.item.menu()
+    # No menu at all is a failure of these checks, not a crash in them: an item
+    # in the menu bar with nothing under it is exactly the defect they guard.
+    items = [menu.itemAtIndex_(i) for i in range(menu.numberOfItems())] if menu else []
+    titles = [str(item.title()) for item in items]
+    rows = [t for t in titles if any(e.label in t for e in history)]
+    checks.append((f"the menu offers every copy ({len(history)} kept)",
+                   len(rows) == len(history)))
+    # Drive the item the way a click does, not the Python method behind it.
+    picked = [item for item in items if str(item.action() or "") == "replay:"]
+    if picked:
+        bar.actions.replay_(picked[-1])
+    checks.append(("choosing the last item hands back the oldest copy",
+                   bool(chosen) and chosen[0] is history[len(history) - 1]))
+    bar.item.statusBar().removeStatusItem_(bar.item)
+    return checks
+
+
 def main() -> int:
     log = daemon.Log(Path("/dev/null"), echo=False)
     mine = clipboard.snapshot()
@@ -188,6 +272,14 @@ def main() -> int:
                   f"(html {len(got_html)}B, rtf {len(rtf)}B)")
             for d in bad:
                 print(f"      FAILED: {d}")
+
+        checks = history_checks(log)
+        bad = [d for d, ok in checks if not ok]
+        failures += len(bad)
+        print(f"{'✓' if not bad else '✗'}  recent copies: "
+              f"{len(checks) - len(bad)}/{len(checks)}")
+        for d in bad:
+            print(f"      FAILED: {d}")
     finally:
         clipboard.restore(mine)
         restored = clipboard.read_text()
