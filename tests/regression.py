@@ -2680,6 +2680,25 @@ def case_message_profile():
             checks.append(("no line runs past the width",
                            max(len(r) for r in rows) <= MESSAGE_MAX_WIDTH))
             checks.append(("the schedule holds together", s.integrity_ok))
+
+        # The load-bearing distinction: a separator is a rule, and the page
+        # either draws one or it does not. The letter-grade scale on page 5 is
+        # columns held apart by white space and nothing else -- given pipes and
+        # a ruled-off header it read as a bordered table the page never drew.
+        five = process(capture_page(schedule, 4), profile="message")
+        undrawn = [b for b in re.findall(r"```\n(.*?)\n```", five.rendered.text, re.S)
+                   if "B+ [88, 90)" in b]
+        checks.append(("the letter-grade scale is a block", len(undrawn) == 1))
+        if undrawn:
+            checks.append(("no rule is drawn where the page draws none",
+                           "|" not in undrawn[0] and "--" not in undrawn[0]))
+            # Aligned by padding alone: the second column has to begin at one
+            # character position on every line, or the block says nothing that
+            # three separate lines would not have said.
+            starts = {line.index("B") for line in undrawn[0].split("\n")
+                      if "B" in line}
+            checks.append((f"and it is still aligned ({sorted(starts)})",
+                           len(starts) == 1))
     sentences = [["Paper 1 Paper 2 Listening Paper 2 Reading Paper-3 Home", "x"], ["y", "z"]]
     checks.append(("a first row of sentences is not read as headings",
                    not _looks_like_labels(sentences, 1)))

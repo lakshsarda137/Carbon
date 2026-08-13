@@ -2157,14 +2157,25 @@ def _flat(cell: str) -> str:
 
 
 def _padded_table(
-    rows: list[list[str]], labelled: bool, ruled: bool = False
+    rows: list[list[str]], labelled: bool, drawn: bool = False
 ) -> tuple[str, str] | None:
     """Rows as an aligned block, or None if it would be too wide to hold.
+
+    `drawn` says whether the document draws the lattice. It decides everything
+    about the separators, and it is not a style choice: a pipe between two
+    columns is a rule, and putting one where the page draws none invents
+    structure the document does not have. The letter-grade scale on the STAT 310
+    syllabus is columns of text held apart by white space and nothing else --
+    given pipes and a ruled-off header it read as a bordered table the page had
+    never drawn. A drawn table gets both, because it draws both.
 
     Returns the block and the characters it added. The block is fenced by the
     caller, since the decision to fence at all belongs with the decision to use
     this form rather than the other one.
     """
+    # Three cells of separator when there is a rule to draw, two of plain white
+    # when there is not -- enough to read as a gap, nothing that reads as ink.
+    gap = " | " if drawn else "  "
     columns = max((len(r) for r in rows), default=0)
     if columns < 2:
         return None
@@ -2176,8 +2187,7 @@ def _padded_table(
         )
         for c in range(columns)
     ]
-    # Three cells per gap: a space, the pipe, a space.
-    widths = _fit_widths(natural, MESSAGE_MAX_WIDTH - 3 * (columns - 1))
+    widths = _fit_widths(natural, MESSAGE_MAX_WIDTH - len(gap) * (columns - 1))
     if widths is None:
         return None
 
@@ -2196,7 +2206,7 @@ def _padded_table(
         ]
         for offset in range(max(len(w) for w in wrapped)):
             lines.append(
-                " | ".join(
+                gap.join(
                     _pad(
                         wrapped[c][offset] if offset < len(wrapped[c]) else "",
                         widths[c],
@@ -2205,18 +2215,18 @@ def _padded_table(
                     for c in range(columns)
                 ).rstrip()
             )
-            added.append("|" * (columns - 1))
+            added.append(("|" if drawn else "") * (columns - 1))
         # A drawn table draws a rule between every row -- that is how its rows
         # were found in the first place -- and once a row can occupy several
         # lines there is nothing else to say where one ends. Reported on the
         # STAT 310 course schedule, which draws one per week and arrived with
         # none of them.
         last = index == len(grid) - 1
-        if ruled and not last and not (labelled and index == 0):
+        if drawn and not last and not (labelled and index == 0):
             rule = "-+-".join("-" * widths[c] for c in range(columns))
             lines.append(rule)
             added.append(rule)
-        if labelled and index == 0:
+        if drawn and labelled and index == 0:
             # A ruled-off header is the one piece of a drawn table that survives
             # into characters, and it is what makes the block read as a table
             # rather than as lines that happen to line up.
@@ -2371,7 +2381,9 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
                 if not any(any(c.strip() for c in row) for row in rows):
                     continue
                 labelled = _looks_like_labels(rows, b.header_rows)
-                aligned = _padded_table(rows, labelled, b.method in ("ruled", "banded"))
+                aligned = _padded_table(
+                    rows, labelled, b.method in ("ruled", "banded")
+                )
                 if aligned is not None:
                     body, cost = aligned
                     parts.append((f"```\n{body}\n```", "table"))

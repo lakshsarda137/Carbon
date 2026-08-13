@@ -48,6 +48,10 @@ workable room is rewritten as one small stack per row rather than squeezed until
 it wraps. **Only plain text is put on the clipboard** — offering a rich form beside
 it would invite the destination to use that instead and throw all of this away.
 
+Where the page draws a table's rules, they are drawn; where the columns are
+held apart by white space alone, so are these — a pipe is a rule, and putting
+one where the document draws none invents structure it does not have.
+
 A column too verbose for the width **wraps inside its column** rather than
 costing the table its shape, and a cell keeps the line breaks the page drew in
 it — so a schedule with two days per cell arrives with those two days on their
