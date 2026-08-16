@@ -33,6 +33,7 @@ from .structure import (
     ACCEPT_CONFIDENCE,
     Analysis,
     Divider,
+    Table,
     analyse,
     arrange_boxes,
     body_size,
@@ -120,6 +121,21 @@ def _closing_stack(doc, pageno: int, remaining: int = LIST_LOOKBACK_PAGES) -> li
     return assign_list_depth(blocks, seed=seed)
 
 
+def _page_frame(box, lines) -> bool:
+    """A box holding nearly everything selected is a frame around the page,
+    not a container of anything in it -- the arrival card's border, at 69.5%
+    of its page, slips under `BOX_MAX_PAGE_FRACTION`."""
+    if not lines:
+        return False
+    x0, y0, x1, y1 = box.bbox
+    inside = sum(
+        1 for l in lines
+        if x0 <= (l.bbox[0] + l.bbox[2]) / 2 <= x1
+        and y0 <= (l.bbox[1] + l.bbox[3]) / 2 <= y1
+    )
+    return inside >= 0.9 * len(lines)
+
+
 def _box_covered(box, lines) -> bool:
     """Whether the selection actually takes in this box, not just a line of it.
 
@@ -142,6 +158,25 @@ def _box_covered(box, lines) -> bool:
     my1 = max(l.bbox[3] for l in mine)
     return (
         (mx1 - mx0) >= (x1 - x0) * 0.5 and (my1 - my0) >= (y1 - y0) * 0.5
+    )
+
+
+def _outside_rules(rules, boxes):
+    """The rules that are not some box's border, nor inside one."""
+    from .evidence import Rules
+
+    if not rules or not boxes:
+        return rules
+
+    def within(box, y=None, x=None, a=0.0, b=0.0) -> bool:
+        x0, y0, x1, y1 = box.bbox
+        if y is not None:
+            return y0 - 2.5 <= y <= y1 + 2.5 and a >= x0 - 2.5 and b <= x1 + 2.5
+        return x0 - 2.5 <= x <= x1 + 2.5 and a >= y0 - 2.5 and b <= y1 + 2.5
+
+    return Rules(
+        [r for r in rules.horizontal if not any(within(bx, y=r[0], a=r[1], b=r[2]) for bx in boxes)],
+        [v for v in rules.vertical if not any(within(bx, x=v[0], a=v[1], b=v[2]) for bx in boxes)],
     )
 
 
@@ -212,6 +247,28 @@ def _weave_pictures(blocks: list, pictures: list) -> None:
         blocks.insert(at, picture)
 
 
+def _containers(boxes, lines) -> list:
+    """The boxes that are containers on the Docs route: side by side with
+    another box, or as wide as the selection. A small box beside running text
+    is a column of that text there (`columns.py`) and is left to it."""
+    if not boxes:
+        return boxes
+    left = min(l.bbox[0] for l in lines)
+    right = max(l.bbox[2] for l in lines)
+    span = max(right - left, 1.0)
+    keep = []
+    for b in boxes:
+        wide = (b.bbox[2] - b.bbox[0]) >= 0.6 * span
+        sibling = any(
+            o is not b
+            and min(o.bbox[3], b.bbox[3]) - max(o.bbox[1], b.bbox[1]) > 0
+            for o in boxes
+        )
+        if wide or sibling:
+            keep.append(b)
+    return keep
+
+
 def _boxed_analysis(lines, boxes, rules, marks, bands, analyser=analyse) -> Analysis:
     """Analyse a page whose content is (partly) held in drawn boxes.
 
@@ -251,7 +308,32 @@ def _boxed_analysis(lines, boxes, rules, marks, bands, analyser=analyse) -> Anal
         (box, absorb(analyser(inside[i], _clip_rules(rules, box.bbox), marks, bands)))
         for i, box in enumerate(boxes)
     ]
-    out_sub = absorb(analyser(outside, rules, marks, bands))
+    # The boxes' own borders are containers, not rules between the blocks
+    # around them: read as rules, each callout's top and bottom edge arrived as
+    # a section divider on either side of it, two lines where the page draws a
+    # box.
+    out_sub = absorb(analyser(outside, _outside_rules(rules, boxes), marks, bands))
+    # A box whose whole content is one layout table -- a callout's badge beside
+    # its text -- is that table with the box's border on its outer edges, not
+    # a table inside a one-cell table: Docs' own form cannot be checked with a
+    # table nested in a cell (its characters arrive twice), and one bordered
+    # table is what a person would draw.
+    framed: list[tuple[float, object]] = []
+    kept_subs = []
+    for box, sub in subs:
+        if (
+            len(sub.blocks) == 1
+            and isinstance(sub.blocks[0], Table)
+            and sub.blocks[0].method == "columns"
+        ):
+            table = sub.blocks[0]
+            table.border = box.color
+            # The table keeps its own extent (its columns and the wrap test
+            # inside them are measured against it); the frame is drawn on it.
+            framed.append((box.bbox[1], table))
+        else:
+            kept_subs.append((box, sub))
+    subs = kept_subs
 
     # Boxes overlapping vertically share a band, transitively; each band
     # becomes one grid.
@@ -279,6 +361,7 @@ def _boxed_analysis(lines, boxes, rules, marks, bands, analyser=analyse) -> Anal
         else:
             y = min((r.y0 for r in block.runs), default=0.0)
         elements.append((y, block))
+    elements.extend(framed)
     elements.sort(key=lambda e: e[0])
     composite.blocks = [e[1] for e in elements]
     composite.owners = owners
@@ -615,6 +698,7 @@ def process(
         order_variants,
         slice_runs,
         split_at_dividers,
+        split_at_links,
         unreported_markers,
     )
 
@@ -775,6 +859,9 @@ def process(
         # document says where the edge is. Before lines are grouped, so a piece
         # is never assigned to a column its neighbour drew a line against.
         runs = split_at_dividers(doc, pageno, runs, rules)
+        # A link over part of a run: the annotation says where it starts and
+        # stops, so the run is cut there and the piece under it linked.
+        runs = split_at_links(doc, pageno, runs)
 
         captured_runs.extend(runs)
 
@@ -820,7 +907,8 @@ def process(
         from .evidence import extract_boxes
 
         boxes = [
-            b for b in extract_boxes(doc, pageno) if _box_covered(b, lines)
+            b for b in extract_boxes(doc, pageno)
+            if _box_covered(b, lines) and not _page_frame(b, lines)
         ]
         # Docs' own form can carry a layout table, so on that profile
         # side-by-side stacks are laid out by their measured columns first
@@ -832,9 +920,11 @@ def process(
             analyser = analyse_columns
             # A drawn box beside text is a column of the same region on this
             # route -- the I-20's Class of Admission box beside three rows of
-            # names -- so boxes are not taken apart first. Their borders are
-            # not carried; their content lands where it sits.
-            boxes = []
+            # names -- so a lone box beside text is not taken apart first.
+            # A box with a sibling beside it (a strip of KPI cards) or one
+            # spanning the selection (a callout) is a container all the same,
+            # and its border is what the reader sees.
+            boxes = _containers(boxes, lines)
         if boxes:
             analysis = _boxed_analysis(lines, boxes, rules, marks, bands, analyser)
         else:

@@ -285,6 +285,12 @@ class _Builder:
         self.row: dict[int, dict] = {}
         self.tbl: dict[int, dict] = {}
         self.rule: dict[int, dict] = {}
+        # Links are a slice of their own, not a text property: an entry with
+        # the address where the link opens and a `null` where it closes.
+        # Measured 2026-08-16 by copying an auto-linked URL out of Docs:
+        # `{"lnks_link": {"lnk_type": 0, "ulnk_url": "https://..."}}` at the
+        # first character, `{"lnks_link": null}` after the last.
+        self.lnk: dict[int, dict] = {}
         self.entities: dict[str, dict] = {}
         self.pictures = 0
         self._n = 0
@@ -334,6 +340,13 @@ class _Builder:
                 t2["ts_va"] = "sub"
             elif c.tag == "br":
                 self.emit_run("\x0b", ts)  # a line break inside a paragraph
+                continue
+            elif c.tag == "a" and c.attrs.get("href"):
+                self.lnk[len(self.text)] = {
+                    "lnks_link": {"lnk_type": 0, "ulnk_url": c.attrs["href"]}
+                }
+                self.inline(c, t2)
+                self.lnk[len(self.text)] = {"lnks_link": None}
                 continue
             elif c.tag == "img":
                 self.pictures += 1
@@ -424,12 +437,19 @@ class _Builder:
         return lid
 
     def list(self, node: Node, ts: dict, depth: int, lid: str | None = None) -> None:
-        if lid is None:
-            lid = self.list_definition(node)
         t_list = _text_style(ts, node.style())
         for li in node.children:
+            # A list nested straight inside a list is the wrapper the emitter
+            # builds for items whose parent lies outside the selection: no item
+            # of its own, one level deeper.
+            if isinstance(li, Node) and li.tag in ("ul", "ol"):
+                self.list(li, t_list, depth + 1)
+                continue
             if not isinstance(li, Node) or li.tag != "li":
                 continue
+            if lid is None:
+                # Made for the first item, so a wrapper list defines nothing.
+                lid = self.list_definition(node)
             lcss = li.style()
             t_li = _text_style(t_list, lcss)
             inline_nodes, sub = [], []
@@ -440,15 +460,29 @@ class _Builder:
                     inline_nodes.append(c)
             # A wrapper item with no marker and no text of its own exists to
             # hold a nested list at the right depth. It is not an item.
+            # It still *is* a level: the list inside it is one deeper, which
+            # is the whole reason the wrapper exists. Passed at the same depth,
+            # the bomb-lab handout's dash items under "gdb" arrived as
+            # top-level bullets in Docs' own form.
             if lcss.get("list-style") == "none" and not any(
                 (isinstance(c, str) and c.strip()) or isinstance(c, Node) for c in inline_nodes
             ):
                 for c in sub:
                     if c.tag in ("ul", "ol"):
-                        self.list(c, t_li, depth)
+                        self.list(c, t_li, depth + 1)
                     else:
-                        self.block(c, t_li, depth)
+                        self.block(c, t_li, depth + 1)
                 continue
+            # The item's own text is a `<p>` inside the `<li>` (see
+            # `_list_item_html`): its face is the item's, and it is not a
+            # block that follows the item.
+            if not any(
+                (isinstance(c, str) and c.strip()) or isinstance(c, Node)
+                for c in inline_nodes
+            ) and sub and sub[0].tag == "p":
+                first = sub.pop(0)
+                t_li = _text_style(t_li, first.style())
+                inline_nodes = first.children
             holder = Node("span")
             holder.children = inline_nodes
             self.inline(holder, t_li)
@@ -547,6 +581,9 @@ class _Builder:
         if css.get("width", "").endswith("%"):
             table_w = float(css["width"].rstrip("%"))
         total_pt = BODY_PT * table_w / 100.0
+        if css.get("width", "").endswith("pt"):
+            # A layout-column table states its width in points (`_table_html`).
+            total_pt = min(_pt(css["width"]), BODY_PT)
         if widths and len(widths) == ncols:
             col_pts = [total_pt * w / 100.0 for w in widths]
         else:
@@ -594,7 +631,11 @@ class _Builder:
                 cell["cell_cs"] = cs
                 cell["cell_rs"] = rs
                 b = st.get("border", "")
-                if hidden or "hidden" in b or "none" in b or not b:
+                # A cell stating its own solid border draws it whatever the
+                # table says: a band of drawn boxes is a borderless scaffold
+                # (`_box_grid_html`) whose cells each carry the box's border.
+                own = bool(b) and "hidden" not in b and "none" not in b
+                if (hidden and not own) or "hidden" in b or "none" in b or not b:
                     for side in ("cell_bt", "cell_bb", "cell_bl", "cell_br"):
                         cell[side] = _border(None, 0)
                 else:
@@ -602,6 +643,20 @@ class _Builder:
                     colour = "#" + m.group(1).lower() if m else "#000000"
                     for side in ("cell_bt", "cell_bb", "cell_bl", "cell_br"):
                         cell[side] = _border(colour, 1)
+                        # Stated, not inherited: with `_i` left true Docs draws
+                        # the table's border (none, on a scaffold) and the
+                        # cell's own value is ignored -- six KPI cards arrived
+                        # frameless.
+                        cell[side + "_i"] = False
+                # A side stated on its own -- a framed layout table draws the
+                # box's border on its outer edges only (`_cell_html`'s frame).
+                for css_side, key in (("top", "cell_bt"), ("bottom", "cell_bb"),
+                                      ("left", "cell_bl"), ("right", "cell_br")):
+                    one = st.get(f"border-{css_side}", "")
+                    if one and "none" not in one and "hidden" not in one:
+                        m = re.search(r"#([0-9a-fA-F]{6})", one)
+                        cell[key] = _border("#" + m.group(1).lower() if m else "#000000", 1)
+                        cell[key + "_i"] = False
                 if "background-color" in st and _color(st["background-color"]):
                     cell["cell_bgc2"] = {
                         "clr_type": 0, "hclr_color": _color(st["background-color"])
@@ -698,7 +753,7 @@ class _Builder:
         if self.text.endswith("\x11\n"):
             self.end_para(_default("paragraph"))
         if self.text.startswith("\x10"):
-            for name in ("para", "txt", "lst", "cell", "row", "tbl", "rule"):
+            for name in ("para", "txt", "lst", "cell", "row", "tbl", "rule", "lnk"):
                 d = getattr(self, name)
                 setattr(self, name, {i + 1: v for i, v in d.items()})
             self.text = "\n" + self.text
@@ -736,6 +791,10 @@ class _Builder:
                 s["stsl_styles"] = arr(self.tbl)
             elif t == "horizontal_rule":
                 s["stsl_styles"] = arr(self.rule)
+            elif t == "link" and self.lnk:
+                s["stsl_styles"] = arr(self.lnk)
+                if n and s["stsl_styles"][0] is None:
+                    s["stsl_styles"][0] = {"lnks_link": None}
         r["dsl_entitymap"] = self.entities
         r["dsl_entitytypemap"] = {k: "list" for k in self.entities}
         return r

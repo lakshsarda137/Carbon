@@ -206,6 +206,10 @@ class Table:
     # Drawn marks on the page, so a cell holding a bulleted list recovers its
     # bullets exactly as a paragraph outside the table would.
     marks: list = field(default_factory=list)
+    # The colour of a box drawn around the whole table, when the table is a
+    # box's entire content (a callout: a badge beside its text, in a frame).
+    # Drawn on the table's outer edges only; the box's border, not a grid.
+    border: int | None = None
 
     @property
     def runs(self) -> list[Run]:
@@ -1210,6 +1214,13 @@ def build_paragraphs(
             # always reach the margin, so this is what separates consecutive
             # list items that carry no bullet character of their own.
             or not prev_full
+            # A line repeating the line above it character for character is
+            # a repeated value, not its overflow. An invoice's "June 11, 2026"
+            # under "June 11, 2026" (date of issue, date due) both reach the
+            # column's edge because the edge is measured off them -- a family
+            # of two -- and the pair fused into one wrapped paragraph. Prose
+            # the page broke never repeats a whole line.
+            or _repeats(prev, line)
             # A drawn bullet introduces a new item even when the text gives no sign.
             or mark_beside(line, marks, base) is not None
             # A continuation of a wrapped line begins at the paragraph's own left
@@ -1229,6 +1240,12 @@ def build_paragraphs(
     for p in paragraphs:
         _classify(p, base, marks)
     return paragraphs
+
+
+def _repeats(a: Line, b: Line) -> bool:
+    """Whether `b` says exactly what `a` says."""
+    ta, tb = " ".join(a.text.split()), " ".join(b.text.split())
+    return bool(ta) and ta == tb
 
 
 # Longer than this and a line is prose, whatever it is set in.

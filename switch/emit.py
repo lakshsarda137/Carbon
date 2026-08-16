@@ -465,6 +465,34 @@ def _state_defaults(style: dict[str, str], block) -> None:
         style.setdefault("text-decoration", "none")
 
 
+def _first_line_indent(p: Paragraph) -> float:
+    """How far the first line starts right of the lines under it.
+
+    A book or a TeX handout opens every paragraph with a first-line indent of
+    an em or so; measured as the paragraph's left edge (the minimum over its
+    lines) it vanished, and "We do make one request" pasted flush with the
+    paragraph above it. Only a positive indent, and only where the lines
+    under it agree on a left edge: a hanging first line is a list body and
+    is handled as one, and a paragraph whose later lines wander is not
+    stating an indent. Two lines at least -- one line has nothing to be
+    indented from.
+    """
+    lines = [l for l in p.lines if l.runs and l.text.strip()]
+    if len(lines) < 2:
+        return 0.0
+    top = lines[0].bbox[1]
+    size = max((r.size for r in p.runs if r.text.strip()), default=10.0)
+    first = [l for l in lines if abs(l.bbox[1] - top) <= 0.5 * size]
+    rest = [l for l in lines if l not in first]
+    if not rest:
+        return 0.0
+    rest_left = [l.bbox[0] for l in rest]
+    if max(rest_left) - min(rest_left) > max(2.0, 0.2 * size):
+        return 0.0
+    indent = min(l.bbox[0] for l in first) - min(rest_left)
+    return indent if indent > max(4.0, 0.3 * size) else 0.0
+
+
 def _paragraph_html(
     p: Paragraph,
     left_origin: float,
@@ -500,6 +528,8 @@ def _paragraph_html(
             # Scaled with the type, because the RTF copy is pre-divided by the
             # same factor AppKit's importer will multiply back in.
             style["margin-left"] = f"{indent * scale:.0f}pt"
+        if (first := _first_line_indent(p)) > 0:
+            style["text-indent"] = f"{first * scale:.0f}pt"
 
     _state_defaults(style, p)
     inner = _shade(_inline(_line_pairs(p.lines), base, scale), background)
@@ -519,8 +549,13 @@ def _cell_html(
     nowrap: bool = False,
     column_centred: bool = False,
     layout: str = "",
+    frame: tuple[int, str] | None = None,
 ) -> tuple[str, str, str, str]:
     """One cell. Returns (html, plain text, characters dropped, markers added).
+
+    `frame` is (colour, sides) when the table sits in a drawn box: the box's
+    border is drawn on this cell's outer edges only ("tblr" letters), never
+    between cells -- a callout's badge and text share one frame.
 
     A cell is a document. Concatenating its lines into one string was fine while
     cells held a date or an amount, and wrong the moment one held a bulleted
@@ -548,6 +583,15 @@ def _cell_html(
             style["padding-left"] = "0"
         if layout in ("last", "only"):
             style["padding-right"] = "0"
+    if frame:
+        colour, sides = frame
+        for letter, side in (("t", "top"), ("b", "bottom"), ("l", "left"), ("r", "right")):
+            if letter in sides:
+                style[f"border-{side}"] = f"1px solid #{colour:06x}"
+        # A little air above and below, as the box has; sideways the cell
+        # keeps what `_edge_padding` said, since stating a horizontal padding
+        # here would be charged against a column measured without it.
+        style["padding-top"] = style["padding-bottom"] = "3px"
     # An empty cell has no text to sit behind, so its own row's extent stands in.
     # A checkbox column is empty by design, and leaving it unpainted punched a
     # white hole through the middle of every banded row.
@@ -710,6 +754,12 @@ def _table_html(
         for share in t.widths:
             edge += width * share / 100.0
             column_right.append(edge)
+        # The last column's edge is the region's own -- its widest line, flush
+        # by construction, so "Springfield, Illinois 62704" fuses with "United
+        # States" under it. Judging it against the selection's margin instead
+        # was tried 2026-08-16 and split every wrapped last column that
+        # really is narrower than the page (the syllabus's OFFICE HOURS, the
+        # I-20's "ACADEMIC AND LANGUAGE", the CXO brief's callouts). Open.
     nowrap = _unwrapped_columns(t, column_right)
     centred = _centred_columns(t)
     rows, lines = [], []
@@ -737,6 +787,11 @@ def _table_html(
             if t.method == "columns":
                 layout = ("only" if len(row) == 1 else "first" if col == 0
                           else "last" if col == len(row) - 1 else "between")
+            frame = None
+            if t.border is not None:
+                sides = ("t" if i == 0 else "") + ("b" if i == len(t.cells) - 1 else "")
+                sides += ("l" if col == 0 else "") + ("r" if col == len(row) - 1 else "")
+                frame = (t.border, sides)
             html, text, drop, add = _cell_html(
                 cell, ruled, scale, shading, box, t.marks,
                 column_right[col] if col < len(column_right) else None,
@@ -745,6 +800,7 @@ def _table_html(
                 col < len(nowrap) and nowrap[col],
                 col < len(centred) and centred[col],
                 layout,
+                frame,
             )
             cells.append(html)
             texts.append(text.strip())
@@ -758,10 +814,25 @@ def _table_html(
     # How wide the document drew the grid is part of the grid. Sized by content
     # instead, a full-width banded table arrives as a narrow column of rows that
     # matches nothing on the page it came from.
-    if span and span > 0 and t.bbox[2] > t.bbox[0]:
+    indent = (
+        t.bbox[0] - left_origin
+        if left_origin is not None and t.bbox[0] - left_origin > 1.0
+        else 0.0
+    )
+    if t.method == "columns" and t.bbox[2] > t.bbox[0]:
+        # In points, not as a share of the selection. The type does not
+        # shrink with the destination, so a region 132pt wide on the page
+        # needs 132pt at the destination, whatever share of the page it was:
+        # as 24% of a 468pt body the invoice's "Date of issue" / "June 11,
+        # 2026" pair got 56pt a cell and every word in it wrapped, with the
+        # whole page empty to its right. Capped at what is left of the body
+        # beyond the indent -- a wider region cannot be given more.
+        room = max(DEST_BODY_PT - indent, 0.0)
+        style["width"] = f"{min(t.bbox[2] - t.bbox[0], room) * scale:.1f}pt"
+    elif span and span > 0 and t.bbox[2] > t.bbox[0]:
         style["width"] = f"{min(100.0, (t.bbox[2] - t.bbox[0]) / span * 100):.0f}%"
-    if left_origin is not None and t.bbox[0] - left_origin > 1.0:
-        style["margin-left"] = f"{(t.bbox[0] - left_origin) * scale:.1f}pt"
+    if indent:
+        style["margin-left"] = f"{indent * scale:.1f}pt"
     return (
         f'<table border="{1 if ruled else 0}"{_style_attr(style)}>'
         + "".join(rows)
@@ -827,6 +898,9 @@ def _stop_row(p) -> bool:
 # Two stops closer than this are the same column; an indent or overhang
 # smaller than this is not worth a cell of its own.
 STOP_COL_TOL = 4.0
+
+# The width Google Docs gives a pasted body: US Letter inside 1in margins.
+DEST_BODY_PT = 468.0
 
 # White that two cells set side by side must have between them, in ems. Far
 # below `TAB_STOP_MIN_EMS`, because a row admitted by `_fits_grid` is precisely
@@ -1041,6 +1115,56 @@ def _stop_grid(rows: list[list[Line]], left: float, right: float) -> list[float]
     return [left] + sorted(stops) + [right]
 
 
+def _right_set_columns(
+    rows: list[list[Line]], grid: list[float], left: float, right: float
+) -> set[float]:
+    """The stops of `grid` whose pieces the document sets against the right
+    margin -- so a piece that merely *fills* such a column is right-set too.
+    Returned as positions, not indices: `_clear_of_text` prunes each table's
+    grid separately, so an index means different things in different tables.
+
+    Whether a piece is set to a right-hand stop cannot always be read off the
+    piece: the widest date of a résumé opens the shared right-hand column by
+    construction (that column is opened at the leftmost right-set start,
+    `_stop_grid`) and also reaches the margin, so it looks exactly like a cell
+    of running text that happens to fill its column. In the HTML the two read
+    identically -- both refuse to wrap and the table's widths give way -- but
+    Google Docs' own form (`gdocs.stop_rows`) turns the alignment into a real
+    tab stop, and a *left* stop at 73% of a 468pt body has 127pt of room for a
+    145pt date: "May 2029 (Expected Graduation)" broke over two lines with the
+    tail on the left margin, on the one route built to carry tab stops.
+
+    The column knows what the cell cannot, as with `_centred_columns`: a stop
+    the author set once is used on every row, and on the other rows the text
+    starts mid-column and ends on the margin. A column is right-set when at
+    least two rows end their last cell on the margin there and at least one of
+    them starts clear of the column's own stop -- the same family-of-two rule
+    `_stop_grid` uses to open the column at all. A column of running text that
+    wraps (the syllabus's TAs / OFFICE HOURS / DROP-IN cells) fills its column
+    on every row and never starts mid-column, so it stays left-set.
+    """
+    if len(grid) < 3:
+        return set()
+    span = max(right - left, 1.0)
+    flush = max(6.0, span * 0.02)
+    members: dict[int, int] = {}
+    strict: set[int] = set()
+    for pieces in rows:
+        groups = _row_groups(pieces, grid)
+        if not groups:
+            continue
+        last = _Group(groups[-1])
+        if last.bbox[2] < right - flush:
+            continue
+        column = min(range(len(grid) - 1), key=lambda i: abs(grid[i] - last.bbox[0]))
+        if column == 0:
+            continue  # a full-width line is not set to a stop
+        members[column] = members.get(column, 0) + 1
+        if last.bbox[0] - grid[column] > STOP_COL_TOL:
+            strict.add(column)
+    return {grid[c] for c, n in members.items() if n >= 2 and c in strict}
+
+
 class _Group:
     """Pieces of one row that share a column, standing in for a single piece.
 
@@ -1137,6 +1261,7 @@ def _aligned_rows_html(
     left: float | None = None,
     span: float | None = None,
     grid: list[float] | None = None,
+    right_set: set[float] | None = None,
 ) -> str:
     """Lines arranged to tab stops, reproduced at the document's own stops.
 
@@ -1169,6 +1294,8 @@ def _aligned_rows_html(
         grid = _stop_grid(rows, left, right)
     grid = _clear_of_text(grid, rows)
     flush = max(6.0, span * 0.02)
+    if right_set is None:
+        right_set = _right_set_columns(rows, grid, left, right)
 
     def column_of(x: float) -> int:
         # Never the last entry: that is the right margin, which is where a
@@ -1254,13 +1381,21 @@ def _aligned_rows_html(
             # cell is running text that wraps. Right-aligning those pushed
             # "OFFICE HOURS:" and "DROP-IN STUDY:" out to the right edge in
             # Google Docs while "TAs:" stayed at the column, so one column read
-            # as three. Costs the resume nothing: its leftmost date opens the
-            # shared right-hand column by construction, so its box already
-            # spans that column and either alignment draws it identically.
+            # as three.
+            # ...unless the *column* is one the document sets against the
+            # margin (`_right_set_columns`): the résumé's widest date opens the
+            # shared right-hand column by construction and fills it, and in
+            # the HTML either alignment draws it identically -- but Docs' own
+            # form makes a tab stop of it, and a left stop at 73% of the body
+            # broke it over two lines.
             at_margin = i == len(pieces) - 1 and piece.bbox[2] >= right - flush
             align = (
                 "right"
-                if at_margin and piece.bbox[0] - grid[start] > STOP_COL_TOL
+                if at_margin
+                and (
+                    piece.bbox[0] - grid[start] > STOP_COL_TOL
+                    or any(abs(grid[start] - x) <= STOP_COL_TOL for x in right_set)
+                )
                 else "left"
             )
             width = (grid[end] - grid[start]) / span * 100
@@ -1358,7 +1493,23 @@ def _list_item_html(
     inner = _shade(_inline(pairs, base, scale), background)
     plain = "".join(text for _, text in pairs).strip()
     lead = "•" if marker_kind(item.marker) == "bullet" else dropped.strip() or "•"
-    return f"<li{_style_attr(style)}>{inner}</li>", f"{lead} {plain}", dropped, lead
+    # The text inside a paragraph of its own, carrying the same face. Word's
+    # importer drops "Times New Roman" stated on a `<li>` -- and only that
+    # face: Georgia and Menlo on the same `<li>` arrive, and so does Times New
+    # Roman on a `<p>` inside it (measured 2026-08-16, eight spellings) -- so
+    # every bulleted line of a Times document arrived in Word's default face
+    # while the prose around it did not. Margins stay on the item; the
+    # paragraph states none, or Word gives it its own.
+    # The full character style, restated (a pasted fragment inherits what it
+    # leaves unsaid), and the item's own margins: Word reads an item's spacing
+    # off this paragraph and ignores the `<li>`'s.
+    para = {k: v for k, v in style.items() if k != "list-style-type"}
+    return (
+        f"<li{_style_attr(style)}><p{_style_attr(para)}>{inner}</p></li>",
+        f"{lead} {plain}",
+        dropped,
+        lead,
+    )
 
 
 # `<ol>` reproduces the sequence a document numbers with; it cannot reproduce
@@ -1418,7 +1569,11 @@ def _list_html(
 
 
 def _nested_list_html(
-    run: list[Paragraph], level: int, scale: float, shading: "Shading | None"
+    run: list[Paragraph],
+    level: int,
+    scale: float,
+    shading: "Shading | None",
+    above: dict[int, float] | None = None,
 ) -> tuple[str, list[str], str, str, list[str]]:
     """One list and everything nested inside it.
 
@@ -1442,6 +1597,8 @@ def _nested_list_html(
     while index < len(run):
         item = run[index]
         html, text, item_dropped, item_added = _list_item_html(item, scale, shading)
+        if above and (points := above.get(id(item), 0.0)) > 0:
+            html = _add_margin(html, "top", points, scale)
         plain.append(text)
         dropped += item_dropped
         added += item_added
@@ -1455,7 +1612,11 @@ def _nested_list_html(
         if index > child_start:
             child_html, child_plain, child_dropped, child_added, child_notes = (
                 _nested_list_html(
-                    run[child_start:index], run[child_start].level, scale, shading
+                    run[child_start:index],
+                    run[child_start].level,
+                    scale,
+                    shading,
+                    above,
                 )
             )
             # Inside the `<li>`, so the destination reads it as a sub-list.
@@ -1586,6 +1747,11 @@ def _box_grid_html(
         "border": "none",
         "margin": "0 0 0.35em 0",
     }
+    # Where the band of boxes begins, as the page places it: an answer box
+    # drawn at the right of a question came out against the left margin.
+    # After the shorthand, which would reset it.
+    if grid.bbox[0] - left_origin > 1.0:
+        table_style["margin-left"] = f"{(grid.bbox[0] - left_origin) * scale:.1f}pt"
     html = (
         f'<table border="0"{_style_attr(table_style)}>'
         + "".join(rows_html)
@@ -1664,6 +1830,39 @@ def _extra_space(blocks: list[Block]) -> dict[int, float]:
     }
 
 
+def _body_size(blocks: list[Block]) -> float:
+    sizes = [r.size for b in blocks for r in b.runs if r.size]
+    return statistics.median(sizes) if sizes else 11.0
+
+
+def _roomy_items(blocks: list[Block]) -> set[int]:
+    """Indices of list items the document spaces as widely as its paragraphs.
+
+    Same measurement as `_extra_space`, read the other way: not the excess over
+    the usual gap but whether the gap above an item reaches it at all. A list
+    set tight -- every gap well under the usual -- stays tight.
+    """
+    spans = [_block_span(b) for b in blocks]
+    gaps: dict[int, float] = {}
+    for i in range(1, len(blocks)):
+        here, above = spans[i], spans[i - 1]
+        if here is None or above is None:
+            continue
+        if None not in (here[0], above[0]) and here[0] != above[0]:
+            continue
+        if (gap := here[1] - above[2]) >= 0:
+            gaps[i] = gap
+    if not gaps:
+        return set()
+    usual = statistics.median(gaps.values())
+    slack = _body_size(blocks) * 0.1
+    return {
+        i
+        for i, gap in gaps.items()
+        if getattr(blocks[i], "kind", "") == "listitem" and gap >= usual - slack
+    }
+
+
 def _add_margin(html: str, side: str, points: float, scale: float) -> str:
     """Add a margin to a block's own markup, on top of what it already sets.
 
@@ -1682,7 +1881,12 @@ def _add_margin(html: str, side: str, points: float, scale: float) -> str:
         tag = re.sub(r'style="([^"]*)"', rf'style="\1;{spaced}"', tag, count=1)
     else:
         tag = f'{tag[:-1]} style="{spaced}">'
-    return tag + html[head.end():]
+    rest = html[head.end():]
+    # An item's text is a paragraph inside it (`_list_item_html`), and Word
+    # reads the spacing off that paragraph, so it carries the margin too.
+    if tag.startswith("<li") and rest.startswith("<p"):
+        rest = _add_margin(rest, side, points, scale)
+    return tag + rest
 
 
 def _flow(
@@ -1700,6 +1904,8 @@ def _flow(
     cell becomes the same list it would be outside one.
     """
     spacing = _extra_space(blocks)
+    roomy = _roomy_items(blocks)
+    body = _body_size(blocks)
     html_parts: list[str] = []
     text_parts: list[str] = []
     notes: list[str] = []
@@ -1729,6 +1935,14 @@ def _flow(
         ]
         if len(every) > 1:
             shared_grid = _stop_grid(every, left_origin, left_origin + span)
+    # Which of those columns the document sets against the right margin, judged
+    # over the same rows: a lone employer/date table cannot see that the
+    # column its date fills is the one every other date is right-set to.
+    shared_right_set = (
+        _right_set_columns(every, shared_grid, left_origin, left_origin + span)
+        if shared_grid
+        else None
+    )
 
     def spaced(markup: str, at: int) -> str:
         """Place the white above a block on whichever paragraph can hold it.
@@ -1817,8 +2031,27 @@ def _flow(
                 index += 1
             run = blocks[run_start:index]
 
+            # The white the document leaves above an item, beyond its usual
+            # (`_extra_space`), goes on that item. `spaced` places only the
+            # run's own leading gap; between items there was nothing to place
+            # it on, and a handout setting 8pt between its bullets arrived as
+            # a solid block.
+            above = {
+                id(blocks[i]): spacing[i]
+                for i in range(run_start + 1, index)
+                if i in spacing
+            }
+            # And an item the document sets as far from its neighbour as it
+            # sets its paragraphs is spaced like a paragraph. Items carry
+            # 0.15em to a paragraph's 0.35em because most lists are set
+            # tight; the bomb-lab handout's are not (9.4pt between bullets,
+            # 9.4pt between paragraphs) and arrived cramped against the
+            # prose around them.
+            for i in roomy:
+                if run_start < i < index:
+                    above[id(blocks[i])] = above.get(id(blocks[i]), 0.0) + 0.2 * body
             markup, plain, dropped, added, run_notes = _nested_list_html(
-                run, base_level, scale, shading
+                run, base_level, scale, shading, above
             )
             # The item that owns this run can be outside the selection -- drag
             # from "Duties and responsibilities of the Treasurer" and the `5.`
@@ -1829,10 +2062,24 @@ def _flow(
             # markers are suppressed: nothing was selected at those levels and
             # nothing may be invented (SR-1). Carries no characters, so like
             # dividers and backdrops it costs the integrity check nothing.
+            # `<ul>`, never `<ol>`: Word draws a marker for the empty item
+            # whatever the style says, and a "1." above a run of dashes
+            # (the bomb-lab handout's tips under "gdb") is an invented
+            # number where a stray bullet is merely a stray bullet. Both
+            # spellings of "none", for the same reason `list-style-type` is
+            # written beside `type=` -- which one an importer reads is not
+            # knowable from here.
+            # A bare `<ul>` around the list, with no `<li>` of its own: Word
+            # makes an empty bulleted line of a wrapper item however its style
+            # reads (measured 2026-08-16: `<ol>` drew "1.", `<ul>` a bullet,
+            # `display:none` an item indented to infinity), and reads a list
+            # nested straight inside a list at the deeper level, which is all
+            # the wrapper is for. Both spellings of "none" for the importers
+            # that would draw a marker for the outer list itself.
             for _ in range(base_level):
                 markup = (
-                    '<ol style="margin:0;padding-left:1.6em">'
-                    f'<li style="list-style:none">{markup}</li></ol>'
+                    '<ul style="margin:0;padding-left:1.6em;'
+                    f'list-style:none;list-style-type:none">{markup}</ul>'
                 )
             text_parts.extend(plain)
             dropped_total += dropped
@@ -1866,7 +2113,13 @@ def _flow(
             html_parts.append(
                 spaced(
                     _aligned_rows_html(
-                        pairs, scale, shading, left_origin, span, shared_grid
+                        pairs,
+                        scale,
+                        shading,
+                        left_origin,
+                        span,
+                        shared_grid,
+                        shared_right_set,
                     ),
                     start,
                 )

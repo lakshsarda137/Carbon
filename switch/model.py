@@ -58,7 +58,16 @@ _SERIF_WORDS = re.compile(
     r"palatino|book|cambria|charter|utopia)",
     re.I,
 )
-_MONO_WORDS = re.compile(r"(mono|courier|consolas|menlo|inconsolata|typewriter)", re.I)
+# `mono(?!type)`: Monotype is a foundry, not a pitch. NimbusMonL is the
+# Courier clone every TeX-built handout sets its code in, and CMTT is Computer
+# Modern Typewriter; neither says "mono" and MuPDF's fixed-pitch flag is unset
+# on both, so the bomb-lab handout's `gdb` and `objdump -t` arrived in Times.
+_MONO_WORDS = re.compile(
+    r"(mono(?!type)|courier|consolas|menlo|monaco|inconsolata|typewriter|"
+    r"nimbusmon|cmtt|texgyrecursor|lucidaconsole|sourcecode|firacode|"
+    r"lettergothic|ocr[ab])",
+    re.I,
+)
 
 # Numeric weights, e.g. "Roboto-700" or "SourceSansPro600".
 _NUM_WEIGHT = re.compile(r"(?<!\d)([1-9]00)(?!\d)")

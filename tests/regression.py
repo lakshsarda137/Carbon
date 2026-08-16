@@ -764,7 +764,8 @@ def case_nested_lists():
         # every item comes out at the top level, which is the reported paste.
         ("a drag below its parent still nests", part_deepest >= 2),
         ("the scaffolding draws no marker of its own",
-         part_html.count("list-style:none") == part_deepest - 1),
+         len(re.findall(r"<ul[^>]*list-style:none", part_html)) == part_deepest - 1
+         and "<li style=\"list-style:none" not in part_html),
         ("the scaffolding adds no characters",
          "5." not in process(part).rendered.text if part else True),
     ] + _nested_across_a_page_break()
@@ -1918,6 +1919,11 @@ def case_stop_rows_do_not_wrap():
         for table in re.findall(r"<table[^>]*>.*?</table>", html, re.S)
     ]
     grids = [g for g in grids if g]
+    # The last cell of every stop row: `_edge_padding` gives it, and only it,
+    # `padding-right:0`.
+    last_cells = [
+        c for c in re.findall(r"<td[^>]*>", html) if "padding-right:0" in c
+    ]
     return [
         ("integrity holds", r.integrity_ok),
         ("the right-set entry is found in a cell of its own", bool(entry)),
@@ -1943,6 +1949,17 @@ def case_stop_rows_do_not_wrap():
         # column of zero width and its whole row to the text beside it.
         ("no entry is given a column of no width",
          all(float(w) > 1.0 for g in grids for w in g)),
+        # And *every* entry against the margin is right-set, including the
+        # widest, which opens the shared column and so also starts at its
+        # stop. Read per cell it looked left-set; the HTML draws either the
+        # same, but Docs' own form makes a real tab stop of the alignment,
+        # and a left stop at 73% of a 468pt body broke "May 2029 (Expected
+        # Graduation)" over two lines (reported 2026-08-16). The column knows
+        # what the cell cannot: every other row is right-set to it.
+        (f"every entry on the margin is right-set "
+         f"({sum('text-align:right' in c for c in last_cells)} of {len(last_cells)})",
+         len(last_cells) >= 5
+         and all("text-align:right" in c for c in last_cells)),
         ("the capture stays fast", r.elapsed < 1.0),
     ] + _stop_row_edges(html)
 
@@ -3170,6 +3187,163 @@ def case_faces_and_scripts():
     return checks
 
 
+
+def case_web_links():
+    """A web link on the page is a link in the paste; a jump inside the PDF is not.
+
+    Built rather than shipped, so the geometry is stated here: one line, the
+    words "Wikipedia article" under a URI link, "page 2" under a GOTO link.
+    The HTML route wraps the linked words in `<a href>` (`attach_links`); on
+    ⌥⇧D Docs reads its own form ahead of the HTML, which carried no link at
+    all -- Docs keeps links in a slice of their own, opened with the address
+    at the first character and closed with `null` after the last (measured
+    2026-08-16 by copying an auto-linked URL out of Docs).
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_link_case.pdf"
+    doc = fitz.open()
+    doc.new_page(width=612, height=200)
+    doc.new_page(width=612, height=200)
+    page = doc[0]  # a second `new_page` orphans an earlier page handle
+    y = 60
+    parts = [("See the ", None), ("Wikipedia article", "https://en.wikipedia.org/wiki/Bomb"),
+             (" and ", None), ("page 2", "goto"), (" for details.", None)]
+    x = 72
+    for text, target in parts:
+        width = fitz.get_text_length(text, fontsize=11)
+        page.insert_text((x, y), text, fontsize=11)
+        rect = fitz.Rect(x, y - 10, x + width, y + 3)
+        if target == "goto":
+            page.insert_link({"kind": fitz.LINK_GOTO, "from": rect, "page": 1})
+        elif target:
+            page.insert_link({"kind": fitz.LINK_URI, "from": rect, "uri": target})
+        x += width
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0), profile="docs")
+    html = r.rendered.html
+    anchors = re.findall(r'<a href="([^"]*)">(.*?)</a>', html, re.S)
+    texts = [re.sub(r"<[^>]+>", "", t) for _, t in anchors]
+    from switch import gdocs
+
+    data, _, _ = gdocs.slice_from_html(html)
+    res = data["resolved"]
+    text = res["dsl_spacers"]
+    link_slice = next(
+        s for s in res["dsl_styleslices"] if s["stsl_type"] == "link"
+    )["stsl_styles"]
+    opens = [
+        (i, v["lnks_link"]["ulnk_url"])
+        for i, v in enumerate(link_slice)
+        if v and v.get("lnks_link")
+    ]
+    closes = [i for i, v in enumerate(link_slice) if v and v.get("lnks_link") is None]
+    start = text.find("Wikipedia article")
+    end = start + len("Wikipedia article")
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the web link is an anchor in the HTML",
+         anchors and anchors[0][0] == "https://en.wikipedia.org/wiki/Bomb"),
+        ("the anchor covers the linked words and no others",
+         texts == ["Wikipedia article"]),
+        ("the jump inside the PDF is not made into a web address",
+         not any("page 2" in t for t in texts)),
+        ("Docs' form opens the link on the first linked character",
+         opens == [(start, "https://en.wikipedia.org/wiki/Bomb")]),
+        ("...and closes it after the last",
+         end in closes),
+        ("the Docs form is offered", bool(r.rendered.docs)),
+    ]
+
+
+def case_repeated_values():
+    """Two identical values under two labels are two entries, not one wrapped line.
+
+    Built rather than shipped, after an invoice's "Date of issue  June 11,
+    2026" / "Date due  June 11, 2026": both dates end on the same point because
+    the region's edge *is* them, so on ⌥⇧D the second read as the first's
+    overflow twice over -- once in `columns._is_stack` (making the rows two
+    columns) and once inside the cell (`build_paragraphs` fusing the two dates
+    into "June 11, 2026 June 11, 2026"), and the columns table was then given
+    24% of the body, so every word in it wrapped.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_repeat_case.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=200)
+    page.insert_text((30, 60), "Invoice number GE9G1D4Z-0015", fontsize=9)
+    for y, label in ((74, "Date of issue"), (88, "Date due")):
+        page.insert_text((30, y), label, fontsize=9)
+        page.insert_text((104, y), "June 11, 2026", fontsize=9)
+    page.insert_text((30, 140), "Cursor", fontsize=9)
+    page.insert_text((250, 140), "Bill to", fontsize=9)
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0), profile="docs")
+    html = r.rendered.html
+    visible = re.sub(r"<[^>]+>", " ", html)
+    visible = " ".join(visible.split())
+    tables = re.findall(r"<table[^>]*>", html)
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the two dates stay two entries",
+         sum(1 for b in re.findall(r"<(?:p|td)[^>]*>(.*?)</(?:p|td)>", html, re.S)
+             if re.sub(r"<[^>]+>", "", b).strip() == "June 11, 2026") == 2),
+        # A layout-column table states its width in points, never as a share
+        # of the page it came from -- the type does not shrink with the page.
+        ("no layout table is sized as a share of the page",
+         not any("width:" in t and "%" in re.search(r"width:[^;\"]*", t).group(0)
+                 for t in tables if "border-collapse:collapse" in t and "hidden" in t
+                 and "margin:0 0 0.5em 0" in t)),
+        ("the Docs form is offered", bool(r.rendered.docs)),
+    ]
+
+
+def case_drawn_cards():
+    """Boxes drawn one edge at a time are containers; a badge beside its text
+    inside one is a framed two-cell table; a strip of cards is one row.
+
+    The CXO brief (`test_cases/`), reported 2026-08-16: six KPI cards pasted
+    as three tab-stop rows running off the margin, and the third callout's
+    heading fell out of its badge-and-text band. See `_edge_drawn_boxes`,
+    `_containers`, the box-border hoist in `_boxed_analysis`, and
+    `column_bands`' bounded upward growth.
+    """
+    path = Path("test_cases") / "MP_Birla_CXO_Brief_FINAL (1).pdf"
+    if not path.exists():
+        return [("brief present", False)]
+    r = process(capture_page(path, 0), profile="docs")
+    html = r.rendered.html
+    tables = re.findall(r"<table[^>]*>(.*?)</table>", html, re.S)
+    cards = [t for t in tables if "19,500" in t and "Stamp Verified" in t]
+    card_cells = re.findall(r"<td[^>]*>", cards[0]) if cards else []
+    quick = next((t for t in tables if ">QUICK<" in t or "QUICK</b>" in t), "")
+    quick_cells = re.findall(r"<td[^>]*>(.*?)</td>", quick, re.S)
+    structural = next((t for t in tables if "STRUCTURAL" in t), "")
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the six cards are one row of six bordered cells",
+         len(card_cells) == 6 and all("border" in c and "solid" in c for c in card_cells)),
+        ("the QUICK WIN callout is a badge cell beside its heading and text",
+         len(quick_cells) == 2 and "QUICK" in quick_cells[0] and "WIN" in quick_cells[0]
+         and "MHR tracking pipeline gap" in quick_cells[1]
+         and "MHR GPS compliance" in quick_cells[1]),
+        ("the badge keeps its tint", "background-color:#e5efeb" in quick),
+        ("the callout carries the box's frame on its outer edges",
+         "border-left:1px solid" in quick and "border-right:1px solid" in quick),
+        # 46.5pt of bold capitals plus Docs' 5pt interior padding and half an
+        # em of slack, in a region 478pt wide: at least 11% of it. The corridor
+        # midpoint alone gave 10.9% and Docs broke it as "STRUCTURA / L".
+        ("STRUCTURAL is not squeezed below its own width",
+         (m := re.search(r'width:([\d.]+)%', structural)) is not None
+         and float(m.group(1)) >= 11.3),
+        ("no box border is drawn as a rule between the callouts",
+         html.count("<hr") <= 6),
+        ("the Docs form is offered", bool(r.rendered.docs)),
+    ]
+
 CASES = [
     ("cell typography", case_cell_typography),
     ("block wide column", case_block_wide_column),
@@ -3212,6 +3386,9 @@ CASES = [
     ("stop geometry", case_stop_geometry),
     ("drawn boxes", case_drawn_boxes),
     ("merged row dividers", case_merged_row_dividers),
+    ("web links", case_web_links),
+    ("repeated values", case_repeated_values),
+    ("drawn cards", case_drawn_cards),
     ("corpus invariant", case_corpus),
 ]
 

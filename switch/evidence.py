@@ -714,6 +714,125 @@ def split_at_dividers(
     return out
 
 
+def split_at_links(
+    doc: "fitz.Document", pageno: int, runs: list[Run]
+) -> list[Run]:
+    """Cut runs that a link annotation covers only part of, and link that part.
+
+    A link is an area, and MuPDF's spans know nothing of it: a phrase linked in
+    the middle of a sentence set in one face is one span, and `attach_links`
+    -- which asks whether the link covers most of the *run* -- rightly says
+    no. TeX's hyperref, and any producer that does not recolour its links,
+    writes every mid-sentence link this way, so the linked words arrived
+    plain. Docs' export recolours them and so splits the span, which is the
+    only reason the syllabus's links ever travelled.
+
+    Same doctrine as `split_at_dividers`: the annotation states where the link
+    starts and stops, the cut is made only between two characters (within
+    `LINK_EDGE_TOL` of the annotation's edge -- a producer pads its click
+    target a shade), the pieces concatenate to exactly what arrived, and it
+    runs after locating, so SR-1 and the matcher never see it.
+    """
+    page = doc[pageno]
+    links = page_links(page)
+    if not links:
+        return runs
+    matrix = page.rotation_matrix if page.rotation else None
+    placed = []
+    for (x0, y0, x1, y1), target in links:
+        if matrix is not None:
+            rect = fitz.Rect(x0, y0, x1, y1) * matrix
+            rect.normalize()
+            x0, y0, x1, y1 = rect.x0, rect.y0, rect.x1, rect.y1
+        placed.append(((x0, y0, x1, y1), target))
+
+    def partial(run: Run):
+        """The links crossing this run's interior, when it is not already theirs."""
+        if run.link:
+            return []
+        width = run.bbox[2] - run.bbox[0]
+        if width <= 0:
+            return []
+        out = []
+        for (x0, y0, x1, y1), target in placed:
+            if not y0 <= (run.bbox[1] + run.bbox[3]) / 2 <= y1:
+                continue
+            overlap = min(run.bbox[2], x1) - max(run.bbox[0], x0)
+            if overlap > 0 and overlap < width * LINK_COVERAGE:
+                out.append(((x0, x1), target))
+        return out
+
+    straddling = {id(r): c for r in runs if (c := partial(r))}
+    if not straddling:
+        return runs
+    crossed = [r for r in runs if id(r) in straddling]
+    chars = _span_char_boxes(
+        doc,
+        pageno,
+        fitz.Rect(
+            min(r.bbox[0] for r in crossed) - 2,
+            min(r.bbox[1] for r in crossed) - 2,
+            max(r.bbox[2] for r in crossed) + 2,
+            max(r.bbox[3] for r in crossed) + 2,
+        ),
+    )
+    out: list[Run] = []
+    for run in runs:
+        spans = straddling.get(id(run))
+        boxes = chars.get(tuple(round(v, 2) for v in run.bbox)) if spans else None
+        if not boxes or len(boxes) != len(run.text):
+            out.append(run)
+            continue
+
+        def boundary(x: float) -> int | None:
+            # The character boundary nearest the annotation's edge, if any is
+            # close enough; the run's own ends count.
+            best, dist = None, LINK_EDGE_TOL
+            for i in range(0, len(boxes) + 1):
+                edge = boxes[i][0] if i < len(boxes) else boxes[-1][1]
+                if abs(edge - x) <= dist:
+                    best, dist = i, abs(edge - x)
+            return best
+
+        cuts: dict[int, str | None] = {}
+        for (x0, x1), target in spans:
+            a, b = boundary(x0), boundary(x1)
+            if a is None or b is None or b <= a:
+                continue
+            cuts[a] = target
+            cuts.setdefault(b, None)
+        edges = sorted(i for i in cuts if 0 < i < len(boxes))
+        if not edges:
+            out.append(run)
+            continue
+        current: str | None = None
+        for a, b in zip([0] + edges, edges + [len(boxes)]):
+            if a in cuts:
+                current = cuts[a]
+            if a >= b:
+                continue
+            out.append(
+                replace(
+                    run,
+                    text=run.text[a:b],
+                    link=current or "",
+                    bbox=(
+                        min(c[0] for c in boxes[a:b]),
+                        run.bbox[1],
+                        max(c[1] for c in boxes[a:b]),
+                        run.bbox[3],
+                    ),
+                )
+            )
+    return out
+
+
+# How far a link annotation's edge may sit from the nearest character
+# boundary and still be read as that boundary. Producers pad the click target
+# by a point or so; a whole character's width would be a different word.
+LINK_EDGE_TOL = 2.0
+
+
 # A picture smaller than this is a spacer or an artifact; one covering more of
 # the page than this is a scanned page or a watermark, which is a different
 # problem than a placed image.
@@ -836,14 +955,138 @@ def extract_boxes(doc: "fitz.Document", pageno: int) -> list[Box]:
         )
         box = Box((rect.x0, rect.y0, rect.x1, rect.y1), rgb)
         # A double-stroked outline is one box, not two.
-        if not any(
-            abs(box.bbox[0] - b.bbox[0]) < 3
-            and abs(box.bbox[1] - b.bbox[1]) < 3
-            and abs(box.bbox[2] - b.bbox[2]) < 3
-            and abs(box.bbox[3] - b.bbox[3]) < 3
-            for b in out
-        ):
+        if not _same_box(box, out):
             out.append(box)
+    for box in _edge_drawn_boxes(page, matrix):
+        if not _same_box(box, out):
+            out.append(box)
+    return out
+
+
+def _same_box(box: Box, boxes: list[Box]) -> bool:
+    return any(
+        all(abs(box.bbox[k] - b.bbox[k]) < 3 for k in range(4)) for b in boxes
+    )
+
+
+# How far apart two edges may be and still meet at a corner. CSS borders and
+# Word cell borders are drawn one side at a time and meet exactly; a hairline
+# of slack covers rounding.
+BOX_CORNER_TOL = 1.5
+
+
+def _edge_drawn_boxes(page, matrix) -> list[Box]:
+    """Boxes whose border is drawn one side at a time.
+
+    A browser rendering CSS, and Word drawing a table, stroke a rectangle as
+    four separate segments -- top, bottom, left, right -- and no single path
+    is closed, so `extract_boxes` saw nothing where a CXO brief drew six KPI
+    cards and three callout boxes, and the cards pasted as three tab-stop rows
+    that ran off the right margin.
+
+    Four segments meeting at their corners are one rectangle. What keeps a
+    table's cells from arriving as boxes is that a table's cells *share*
+    their edges -- the line between two cells is one segment serving both --
+    while a card's border is its own: a rectangle whose edge is also the edge
+    of another rectangle is a cell of a lattice, which `find_ruled_tables`
+    reads, and is refused here.
+    """
+    hs: list[tuple[float, float, float, object]] = []  # (y, x0, x1, colour)
+    vs: list[tuple[float, float, float, object]] = []  # (x, y0, y1, colour)
+    for path in _drawings(page):
+        if path.get("type") != "s":
+            continue
+        for item in path.get("items", []):
+            if item[0] != "l":
+                continue
+            a, b = item[1], item[2]
+            if abs(a.y - b.y) <= 0.5 and abs(a.x - b.x) >= RULE_MIN_LENGTH:
+                hs.append((a.y, min(a.x, b.x), max(a.x, b.x), path.get("color")))
+            elif abs(a.x - b.x) <= 0.5 and abs(a.y - b.y) >= RULE_MIN_LENGTH:
+                vs.append((a.x, min(a.y, b.y), max(a.y, b.y), path.get("color")))
+    if not hs or not vs:
+        return []
+
+    def near(a: float, b: float) -> bool:
+        return abs(a - b) <= BOX_CORNER_TOL
+
+    rects: list[tuple[float, float, float, float, object]] = []
+    for y0, hx0, hx1, colour in hs:
+        if hx1 - hx0 < BOX_MIN_WIDTH:
+            continue
+        for y1, bx0, bx1, _ in hs:
+            if y1 - y0 < BOX_MIN_HEIGHT or not (near(hx0, bx0) and near(hx1, bx1)):
+                continue
+            left = any(near(x, hx0) and near(a, y0) and near(b, y1) for x, a, b, _ in vs)
+            right = any(near(x, hx1) and near(a, y0) and near(b, y1) for x, a, b, _ in vs)
+            if left and right:
+                rects.append((hx0, y0, hx1, y1, colour))
+    # A rectangle sharing an edge line with another is a lattice cell.
+    def shares_edge(r, others) -> bool:
+        x0, y0, x1, y1, _ = r
+        for o in others:
+            if o is r:
+                continue
+            ox0, oy0, ox1, oy1, _ = o
+            # Same horizontal line, overlapping in x; or same vertical line,
+            # overlapping in y.
+            if (near(y0, oy0) or near(y0, oy1) or near(y1, oy0) or near(y1, oy1)) and min(x1, ox1) - max(x0, ox0) > BOX_CORNER_TOL:
+                if near(y0, oy1) or near(y1, oy0) or (near(y0, oy0) and near(y1, oy1) and (near(x0, ox1) or near(x1, ox0))):
+                    return True
+            if (near(x0, ox0) or near(x0, ox1) or near(x1, ox0) or near(x1, ox1)) and min(y1, oy1) - max(y0, oy0) > BOX_CORNER_TOL:
+                if near(x0, ox1) or near(x1, ox0):
+                    return True
+        return False
+
+    def covered(segments, lo, hi, span) -> float:
+        """How much of `lo..hi` collinear segments cover, overlaps counted once."""
+        parts = sorted((max(a, lo), min(b, hi)) for a, b in segments if min(b, hi) > max(a, lo))
+        total, cursor = 0.0, lo
+        for a, b in parts:
+            a = max(a, cursor)
+            if b > a:
+                total += b - a
+                cursor = b
+        return total / max(span, 1.0)
+
+    def latticed(r) -> bool:
+        """Strokes inside the rectangle spanning most of it: a table's own
+        border, whose interior the lattice reader owns. Collinear pieces
+        count together -- Word draws a row rule one cell at a time."""
+        x0, y0, x1, y1, _ = r
+        w, h = x1 - x0, y1 - y0
+        rows: dict[float, list] = {}
+        for y, a, b, _ in hs:
+            if y0 + BOX_CORNER_TOL < y < y1 - BOX_CORNER_TOL:
+                key = round(y * 2) / 2
+                rows.setdefault(key, []).append((a, b))
+        if any(covered(segs, x0, x1, w) >= 0.6 for segs in rows.values()):
+            return True
+        cols: dict[float, list] = {}
+        for x, a, b, _ in vs:
+            if x0 + BOX_CORNER_TOL < x < x1 - BOX_CORNER_TOL:
+                key = round(x * 2) / 2
+                cols.setdefault(key, []).append((a, b))
+        return any(covered(segs, y0, y1, h) >= 0.6 for segs in cols.values())
+
+    page_area = page.rect.width * page.rect.height or 1.0
+    out: list[Box] = []
+    for r in rects:
+        x0, y0, x1, y1, colour = r
+        if (x1 - x0) * (y1 - y0) >= page_area * BOX_MAX_PAGE_FRACTION:
+            continue
+        if shares_edge(r, rects) or latticed(r):
+            continue
+        rect = fitz.Rect(x0, y0, x1, y1)
+        if matrix is not None:
+            rect = rect * matrix
+            rect.normalize()
+        rgb = (
+            (int(colour[0] * 255) << 16) | (int(colour[1] * 255) << 8) | int(colour[2] * 255)
+            if colour
+            else 0x222222
+        )
+        out.append(Box((rect.x0, rect.y0, rect.x1, rect.y1), rgb))
     return out
 
 
@@ -1004,6 +1247,9 @@ def _rgb_int(fill) -> int:
 # At or above this luminance a fill is indistinguishable from the page a
 # destination will paste onto, so stating it adds markup and no information.
 NEAR_WHITE = 235
+# A tinted fill stays visible against white further up the scale than a grey.
+NEAR_WHITE_TINTED = 245
+TINT_SPREAD = 8
 
 
 # Rounding between the content stream's floats and the rasteriser's bytes moves
@@ -1020,10 +1266,19 @@ def _close(a: int, b: int) -> bool:
 
 
 def near_white(color: int | None) -> bool:
+    """Whether a fill is indistinguishable from the page it will be pasted on.
+
+    Luminance alone missed the CXO brief's badges: a warm tan at 237.7 and a
+    pale green at 235.6 sit visibly against the white beside them, while a
+    neutral grey at the same luminance does not. A tinted fill -- channels
+    apart by more than `TINT_SPREAD` -- has to be brighter still to vanish.
+    """
     if color is None:
         return True
     r, g, b = (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF
-    return (0.299 * r + 0.587 * g + 0.114 * b) >= NEAR_WHITE
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    tinted = max(r, g, b) - min(r, g, b) > TINT_SPREAD
+    return lum >= (NEAR_WHITE_TINTED if tinted else NEAR_WHITE)
 
 
 def extract_fills(doc: "fitz.Document", pageno: int) -> list[Fill]:

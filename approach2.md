@@ -54,10 +54,13 @@ capture ──► locate ──► lines (pieces) ──► analyse ──► bl
 ```
 
 1. **`switch/pipeline.py`** — profile `docs` runs `columns.analyse_columns`
-   instead of `structure.analyse` (also inside drawn boxes: on this route a box
-   beside text is a column of the same region, so `_boxed_analysis` is not used
-   to take boxes apart). Everything else — locating, tables, lists, integrity
-   check — is the shared path.
+   instead of `structure.analyse`. Drawn boxes count only as *containers*
+   (`_containers`): one with a sibling beside it (a strip of KPI cards) or
+   spanning the selection (a callout); a lone box beside text is a column of
+   that text (the I-20's F-1). A box whose whole content is one columns table
+   is that table with the box's border on its outer edges — never a table in a
+   cell. Everything else — locating, tables, lists, integrity check — is the
+   shared path.
 2. **`switch/emit.py`** — renders the blocks to the same HTML ⌥⇧C makes. A
    column region is a `Table` with `method="columns"`: borderless, first cell
    padded to the margin, its own left indent, the wrap test inside its cells
@@ -116,7 +119,12 @@ from a real Docs copy):
   of white).
 - Table `tbls_cols`: `col_wt` **0** with `col_wv` in points is a fixed width
   (`2` is stored and never laid out); `tbls_in` indent; `tbls_bw` border.
-- Cell: padding `cell_pt/pb/pl/pr`, borders per side, `cell_bgc2`, and
+- Links: a slice of their own, `{"lnks_link": {"lnk_type": 0, "ulnk_url":
+  "…"}}` on the first linked character and `{"lnks_link": null}` after the
+  last (copied out of Docs 2026-08-16; a real ⌘C needs Chrome frontmost).
+- Cell: padding `cell_pt/pb/pl/pr`, borders per side (`cell_bl…`, each with
+  its `_i` flag set **false** or Docs draws the table's border instead — six
+  bordered cards arrived frameless), `cell_bgc2`, and
   **`cell_cs`/`cell_rs` on a spanning cell with every covered cell still
   present** — empty, both spans 0. Leave the covered cells out and the spanning
   cell draws short.
@@ -163,15 +171,20 @@ cells, which is how a person lays two stacks out in Docs. So on this route:
    wrap. Everything else stays pairs — the résumé's dates depend on that.
 4. **Refusals.** A column that is only list markers (a hanging "ii." beside its
    item); an equation (a third of the pieces single glyphs or private-use
-   brackets); and any region whose widest **word** would not fit `468pt ×
-   share` — a 1366pt-wide statement's label column gets 41pt in Docs and every
-   word wraps, so it keeps the tab-stop rows the destination re-flows.
+   brackets); a line repeating the line above it character for character (a
+   repeated value, not its overflow — the invoice's two "June 11, 2026"); and
+   any region whose widest **word**, plus Docs' 5pt of padding on each interior
+   cell edge, would not fit its column at the table's real width — a 1366pt
+   statement's label column gets 41pt and every word wraps, so it keeps the
+   tab-stop rows the destination re-flows.
 5. **Emit.** One `Table(method="columns")`, one row, one cell per column, each
    cell in reading order and a document of its own (`_cell_html` →
-   `build_paragraphs`), boundaries at corridor midpoints, widths as shares of
-   the region's own extent, the table indented to where the region begins.
-   Rules are restored once, over the whole result, since a band's own pass
-   cannot see a rule between itself and a neighbour.
+   `build_paragraphs`), boundaries at corridor midpoints, a narrow column
+   widened by what its widest word and the padding need (`_fit_padding`), the
+   table sized in **points** — the type does not shrink with the page, so a
+   region 132pt wide needs 132pt, whatever share of the page it was — capped at
+   the body less its indent. Rules are restored once, over the whole result,
+   since a band's own pass cannot see a rule between itself and a neighbour.
 
 Row alignment across cells is not enforced; the paragraphs' measured excess
 spacing (`_extra_space`, which Docs honours inside cells) carries it where the
@@ -210,6 +223,8 @@ page has it.
 | "CONTINUED ATTENDANCE" small and raised | read as a script riding on a lone 10pt space | a script needs text to ride on |
 | Syllabus in Times, I-20 values in Arial | NimbusSanL flagged serif; `CourierNew` matched with a space | sans override by name; match names without spaces |
 | Grade-12 p5 as loose lines on both routes | Word starts each column divider 5.3pt below the row rule; lattice wanted 2pt | bound the undrawn stretch by 1.5 cell margins (`BRIDGE_INSET`) |
+| Invoice dates wrapped word by word; widest résumé date on two lines | identical lines read as a wrap; a table given 24% of the body; a date filling its column read as a left stop | repeated line = repeated value; layout tables in points; alignment per column |
+| CXO brief: cards as rows off the margin, callout heading adrift, badges unshaded and frameless, nested table doubling the payload's text | edge-drawn boxes unseen; band growth; tinted fills under `NEAR_WHITE`; cell `_i` flags; a table in a cell | `_edge_drawn_boxes`, bounded growth, `NEAR_WHITE_TINTED`, `_i = false`, box border hoisted onto the table |
 
 ---
 
@@ -219,10 +234,9 @@ page has it.
   Doc (a merged cell, a rule, an indented paragraph, a resized column), select
   all, ⌘C, dump `org.chromium.web-custom-data`, and diff against what we write.
   Ten minutes per fact; guessing cost an afternoon each time.
-- **Fresh document per paste.** `docs.new` every time; the first click after
-  navigation is eaten. Republish the pasteboard immediately before pasting —
-  something on this machine restores the previous clipboard after ~30 s, and
-  the paste will otherwise carry whatever the terminal last printed.
+- **Fresh document per paste.** `docs.new` every time; the first paste after
+  navigating is lost — republish, click once, ⌘V again. Something on this
+  machine restores the previous clipboard after ~30 s.
 - **Read the log line before any theory.** `recovered of reported` and the
   `layers:` list say whether characters were lost at capture, and on which
   rung. Two of the three "the paste is wrong" reports in this work were the
@@ -241,12 +255,10 @@ page has it.
   matrices.
 - **Each assertion is run with the mechanism switched off** (monkeypatch the
   function or constant) and watched to fail before it is kept.
-- **Physical quantities over fractions** where the document supplies one:
-  Word's 0.08in cell margin, the destination's 468pt body, half a line of white.
-  Fractions of a row flapped at exactly the threshold twice.
+- **Physical quantities over fractions**: Word's 0.08in cell margin, the
+  468pt body, half a line of white. Fractions flapped at the threshold twice.
 - **Docs is not the only reader.** Word and Gmail still get the ⌥⇧C HTML/RTF
-  from a ⌥⇧D copy; nothing here may make that worse, which is why the routes
-  share the HTML and differ only afterwards.
+  from a ⌥⇧D copy, so the routes share the HTML and differ only afterwards.
 
 ---
 
@@ -255,6 +267,9 @@ page has it.
 - Pictures in the Docs form (platform wall; see above).
 - Row alignment across the cells of a column region rests on measured spacing;
   a stack that is shorter than its neighbour ends higher.
-- Not measured over the corpus in Docs itself — only the pages of `test_cases/`
-  were pasted and looked at.
+- The last column of a columns table judges wraps against its own widest line
+  ("Springfield, Illinois 62704" fuses with "United States" under it); judging
+  it against the page margin split every narrower last column, so it stands.
+- Not measured over the corpus in Docs itself — the pages of `test_cases/`,
+  the invoice, the brief and the arrival card were pasted and looked at.
 - Payloads run 200KB–1MB because the style arrays are per character.

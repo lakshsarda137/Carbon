@@ -198,9 +198,21 @@ def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> bool:
         if not left_aligned:
             continue
         boundary = boundaries[c + 1]
+        # A boundary that is only the column's own widest line means nothing
+        # about wrapping, and when every line in the column ends there it is
+        # only that: two identical "June 11, 2026" under "Date of issue" and
+        # "Date due" both reach the region's right edge because the edge *is*
+        # them, and the second read as the first's overflow. A paragraph the
+        # page broke has an end -- some line stops short of the boundary.
         for prev_cell, cur_cell in zip(stack, stack[1:]):
             last = max(prev_cell, key=lambda l: l.bbox[2])
             prev_right = last.bbox[2]
+            # A line repeating the line above it, character for character,
+            # is a repeated value, not its overflow: the invoice's "June 11,
+            # 2026" under "June 11, 2026" both reach the region's edge because
+            # the edge *is* them. Prose the page broke never repeats a line.
+            if _same_text(last, min(cur_cell, key=lambda l: l.bbox[0])):
+                continue
             first = min(cur_cell, key=lambda l: l.bbox[0])
             word = _first_word_width(first)
             # A wrap continues in the style it left off in. A value set under
@@ -209,6 +221,10 @@ def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> bool:
             if prev_right + word + 0.25 * base > boundary and _same_style(last, first):
                 return True
     return False
+
+
+def _same_text(a: Line, b: Line) -> bool:
+    return " ".join(a.text.split()) == " ".join(b.text.split()) and bool(a.text.strip())
 
 
 def _same_style(a: Line, b: Line) -> bool:
@@ -307,8 +323,20 @@ def column_bands(
             region_left = min(l.bbox[0] for r in band_rows for l in r.lines)
             if min(l.bbox[0] for l in above.lines) < region_left - base:
                 break
-            if not internal(_intersect(corridors, _free(above, left, right))) == corridors:
+            # Narrowing a corridor is not crossing it -- the same standard the
+            # band grows downward by. Demanding the corridors unchanged left the
+            # CXO brief's "QUICK" (4pt wider than the "WIN" under it) and the
+            # heading above both outside the callout's badge-and-text band.
+            kept = internal(_intersect(corridors, _free(above, left, right)))
+            if len(kept) != len(corridors) or any(
+                (k1 - k0) < (c1 - c0) - base
+                for (k0, k1), (c0, c1) in zip(kept, corridors)
+            ):
+                # Narrowed by more than an em is crossed: the I-20's "endorsement
+                # is valid for one year." ran into the first corridor of the
+                # signature strip under it and was pulled into its first cell.
                 break
+            corridors = kept
             band_rows.insert(0, flow.pop())
         # The region's own extent, not the selection's: the units list sits
         # 22pt in from the body and stops short of the margin, and a table
@@ -342,7 +370,7 @@ def _widest_word(line: Line) -> float:
     return per_char * max(len(w) for w in words)
 
 
-def _fits_destination(cells, boundaries: list[float], span: float) -> bool:
+def _fits_destination(cells, boundaries: list[float], span: float, left: float = 0.0) -> bool:
     """Whether every column's widest *word* fits its share of the body.
 
     A word, not a piece: prose re-wraps inside its column and only a word
@@ -351,15 +379,62 @@ def _fits_destination(cells, boundaries: list[float], span: float) -> bool:
     """
     if span <= 0:
         return False
-    scale = DEST_BODY_PT / span
+    # The table is emitted at its own width in points, indented to where the
+    # region begins, and only squeezed where that would run past the body --
+    # so a column keeps its measured width unless the region does not fit.
+    region = boundaries[-1] - boundaries[0]
+    room = max(DEST_BODY_PT - (boundaries[0] - left), 1.0)
+    scale = min(1.0, room / max(region, 1.0))
     for k, cell in enumerate(cells):
         if not cell:
             continue
-        widest = max(_widest_word(l) for l in cell)
+        widest = max(_widest_word(l) for l in cell) + _cell_padding(k, len(cells))
         given = (boundaries[k + 1] - boundaries[k]) * scale
         if widest > given:
             return False
     return True
+
+
+# The padding Google Docs charges a pasted cell on each edge not stated zero
+# (see `_edge_padding`): the outer edges of a layout table are stated, the
+# interior ones are not.
+DOCS_CELL_PAD = 5.0
+
+
+def _cell_padding(k: int, ncols: int) -> float:
+    return DOCS_CELL_PAD * ((0 if k == 0 else 1) + (0 if k == ncols - 1 else 1))
+
+
+def _fit_padding(cells, boundaries: list[float], base: float = 10.0) -> list[float]:
+    """Widen a column whose widest word plus the destination's cell padding
+    would not fit its measured share, at the expense of the column beside it.
+
+    The boundaries are corridor midpoints, so a narrow badge column gets half
+    a corridor of slack and Docs then takes 5pt of it on each interior edge:
+    "STRUCTURAL" -- 46.5pt of bold small capitals in a 52pt column -- broke
+    as "STRUCTURA / L". A column is widened only as far as its neighbour can
+    give without breaking its own widest word.
+    """
+    b = list(boundaries)
+    n = len(cells)
+    for k in range(n - 1):
+        if not cells[k]:
+            continue
+        # Half an em of slack: the word's width is estimated from the line's
+        # average advance, and bold capitals run wider than that.
+        need = max(_widest_word(l) for l in cells[k]) + _cell_padding(k, n) + 0.5 * base
+        have = b[k + 1] - b[k]
+        if have >= need:
+            continue
+        neighbour_need = (
+            (max(_widest_word(l) for l in cells[k + 1]) + _cell_padding(k + 1, n) + 0.5 * base)
+            if cells[k + 1]
+            else 0.0
+        )
+        spare = (b[k + 2] - b[k + 1]) - neighbour_need
+        shift = min(need - have, max(spare, 0.0))
+        b[k + 1] += shift
+    return b
 
 
 def analyse_columns(
@@ -409,7 +484,8 @@ def analyse_columns(
         cells: list[list[Line]] = [[] for _ in range(ncols)]
         for l in band.lines:
             cells[_column_of((l.bbox[0] + l.bbox[2]) / 2, b)].append(l)
-        if not _fits_destination(cells, b, right - left):
+        b = _fit_padding(cells, b, base)
+        if not _fits_destination(cells, b, right - left, left):
             sub = analyse(band.lines, rules, marks, bands, page_depths=page_depths)
             result.blocks.extend(x for x in sub.blocks if not isinstance(x, Divider))
             result.warnings.extend(sub.warnings)
