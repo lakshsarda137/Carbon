@@ -30,11 +30,39 @@ nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log
 Drop `--allow-inference` to stay entirely offline. Nothing is sent anywhere
 without that flag.
 
+### The menu bar
+
+Switch has no window. It puts an icon in the menu bar, which is how you tell it
+is running at all, and which of five things it is doing:
+
+| icon | means |
+|---|---|
+| 🗎 document on a clipboard | running, waiting for the hotkey |
+| ⋯ in a circle | capturing right now |
+| ✓ in a circle | that one came back with its formatting — clears after a second |
+| ! in a circle | that one came back as plain text, empty, or failed. Stays until the next capture replaces it |
+| ⚠ in a triangle | the hotkeys are doing nothing, because Accessibility has not been granted |
+
+Open it for what the last capture actually did — the document, how much came
+back, whether it was rich, how long it took — which is the log's own line
+without the log. It also holds **Open Log**, **Quit Switch**, and, when the
+permission is missing, **Grant Accessibility…**, which opens the right pane of
+System Settings.
+
+`--no-menu-bar` runs without it.
+
+The permission is worth one note. Granting it to a **running** daemon does not
+take effect: macOS reads the grant when a process first connects, so Switch has
+to be restarted afterwards. The menu says so rather than claiming to be ready,
+and offers **Restart Switch** when it is running as a bundle.
+
 ### As an app bundle
 
 ```bash
 python3 package.py                      # builds ~/Applications/Switch.app
 python3 package.py --universal          # keep Intel too, roughly +20MB
+python3 package.py --prefix build --no-register --dmg
+                                        # builds build/Switch.app + Switch.dmg
 open -a ~/Applications/Switch.app
 ```
 
@@ -52,6 +80,39 @@ anything downloaded; distributing it needs a Developer ID certificate,
 `--options runtime` and `notarytool`. And nobody can grant Accessibility on the
 user's behalf — that is a manual step in System Settings, and there is no
 first-run screen explaining it.
+
+### Test the DMG on another Mac
+
+The DMG is for a controlled test on a Mac whose user trusts the person who built
+it. The default build is Apple Silicon-only; use `--universal` only when the
+Python runtime and every native dependency used for the build actually contain
+both `arm64` and `x86_64` slices.
+
+1. Send `build/Switch.dmg` to the test Mac and open it.
+2. Drag `Switch.app` onto the Applications shortcut.
+3. Because this build is ad-hoc signed and not notarized, macOS may block the
+   first launch. Control-click `/Applications/Switch.app`, choose **Open**, and
+   confirm only if the tester trusts the build. If that override is unavailable,
+   a controlled tester can remove the quarantine attribute explicitly:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Switch.app
+   ```
+
+   Do not use that command for a DMG from an untrusted source. Public or wider
+   beta distribution should use Developer ID signing and Apple notarization
+   instead.
+4. Start the app, then enable **Switch** in System Settings → Privacy & Security
+   → Accessibility. Quit and reopen it after granting permission; the permission
+   is read only at startup.
+5. Open a text-based PDF in Preview, select text, press **⌥⇧C**, and paste into
+   Google Docs or Word. Check `~/Library/Logs/switch.log` if no sound plays or the
+   result is plain text.
+
+`Switch.app` is a background agent (`LSUIElement`), so it intentionally has no
+Dock icon or normal application window. The menu bar icon is the whole of its
+interface — and it appears whether or not the permission was granted, so a
+launch that cannot do anything yet still has somewhere to say so.
 
 ### Permission
 
@@ -466,6 +527,7 @@ there. `CLAUDE.md` has all of these arguments in full.
 | `clipboard.py` | Multi-representation pasteboard read/write |
 | `pipeline.py` | Merges the evidence layers; chooses candidate pages and locates the selection |
 | `daemon.py` | Hotkeys, destination profiles, threading, feedback |
+| `menubar.py` | The status item: what state the icon shows and what the menu says |
 
 `package.py` builds the app bundle: a compiled launcher, the interpreter copied
 in beside it, ad-hoc signed.

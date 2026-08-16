@@ -19,10 +19,15 @@ import time
 from pathlib import Path
 
 import Quartz
-from AppKit import NSSound
+from AppKit import (
+    NSApplication,
+    NSApplicationActivationPolicyAccessory,
+    NSSound,
+)
 
 from . import capture as capture_mod
 from . import clipboard
+from . import menubar
 from .capture import capture
 from .config import SETTINGS
 from .pipeline import Result, process
@@ -131,8 +136,12 @@ def wait_for_modifiers_clear(timeout: float = 0.8) -> bool:
 
 def run_capture(
     allow_inference: bool, log: Log, profile: str = "document"
-) -> tuple[Result, list]:
-    """Borrow the pasteboard, capture, reconstruct, and return the result."""
+) -> tuple[Result, list, object]:
+    """Borrow the pasteboard, capture, reconstruct, and return the result.
+
+    The `Capture` comes back too. It is the only thing that knows what was read
+    from -- the application and the document -- and the menu bar names it.
+    """
     saved = clipboard.snapshot()
     original_synthetic = capture_mod.synthetic_copy
 
@@ -150,6 +159,7 @@ def run_capture(
         return (
             process(cap, allow_inference=allow_inference, profile=profile),
             saved,
+            cap,
         )
     finally:
         capture_mod.synthetic_copy = original_synthetic
@@ -173,12 +183,30 @@ def publish(result: Result, saved: list, log: Log) -> None:
 
 
 class Daemon:
-    def __init__(self, allow_inference: bool, log: Log):
+    def __init__(
+        self,
+        allow_inference: bool,
+        log: Log,
+        blocked: bool = False,
+        menu_bar: bool = True,
+    ):
         self.allow_inference = allow_inference
         self.log = log
         self.results: queue.Queue = queue.Queue()
         self.busy = threading.Lock()
         self.tap = None
+
+        # -- what the menu bar reads -------------------------------------
+        #
+        # `blocked` means the hotkeys are not listening: no Accessibility grant,
+        # or no event tap. The daemon stays up anyway so there is something to
+        # look at and somewhere to grant it from.
+        self.blocked = blocked
+        self.menu_bar = menu_bar
+        self.ui = None
+        self.state = menubar.BLOCKED if blocked else menubar.READY
+        self.last: menubar.Last | None = None
+        self._flash_until = 0.0
 
     # -- worker ------------------------------------------------------------
 
@@ -188,10 +216,13 @@ class Daemon:
             return
         try:
             self.log(f"hotkey ({profile})")
-            result, saved = run_capture(self.allow_inference, self.log, profile)
-            self.results.put((result, saved))
+            result, saved, cap = run_capture(self.allow_inference, self.log, profile)
+            self.results.put((result, saved, cap))
         except Exception as exc:  # never let a failure kill the daemon
             self.log(f"  ! capture failed: {exc!r}")
+            # An assignment, not an AppKit call: `drain` moves the icon.
+            self.last = menubar.Last(at=time.strftime("%H:%M:%S"), outcome="failed")
+            self.state = menubar.DEGRADED
         finally:
             self.busy.release()
 
@@ -200,14 +231,57 @@ class Daemon:
     def drain(self) -> None:
         while True:
             try:
-                result, saved = self.results.get_nowait()
+                result, saved, cap = self.results.get_nowait()
             except queue.Empty:
-                return
+                break
             try:
                 publish(result, saved, self.log)
                 report(self.log, result)
+                self.note(result, cap)
             except Exception as exc:
                 self.log(f"  ! publish failed: {exc!r}")
+                # Replace the record too, not only the icon. Leaving the last
+                # good capture's numbers under a red icon reads as that capture
+                # having gone wrong, and it did not -- this one did.
+                self.last = menubar.Last(
+                    at=time.strftime("%H:%M:%S"), outcome="failed"
+                )
+                self.state = menubar.DEGRADED
+        self.refresh()
+
+    def note(self, result: Result, cap) -> None:
+        """Reduce the capture to the handful of numbers the menu shows."""
+        r = result.rendered
+        empty = not r.text.strip()
+        source = ""
+        if cap is not None:
+            document = getattr(cap, "document", None)
+            source = document.name if document else (getattr(cap, "app_name", "") or "")
+        self.last = menubar.Last(
+            at=time.strftime("%H:%M:%S"),
+            source=source,
+            chars=len(r.text),
+            tables=result.tables,
+            rich=bool(r.html),
+            ms=round(result.elapsed * 1000),
+            warnings=len(result.warnings),
+            outcome="empty" if empty else "captured",
+        )
+        # What the icon is for is the difference between a capture that carried
+        # the document's structure and one that came back as a wall of text --
+        # which today is only ever said in a log line nobody is reading.
+        degraded = empty or not r.html or not result.integrity_ok
+        self.state = menubar.DEGRADED if degraded else menubar.DONE
+        self._flash_until = time.monotonic() + menubar.FLASH_SECONDS
+
+    def refresh(self) -> None:
+        """Put the state on the icon. The only place this process touches AppKit."""
+        if self.blocked:
+            self.state = menubar.BLOCKED
+        elif self.state == menubar.DONE and time.monotonic() >= self._flash_until:
+            self.state = menubar.READY
+        if self.ui is not None:
+            self.ui.set_state(self.state)
 
     # -- tap ---------------------------------------------------------------
 
@@ -241,6 +315,10 @@ class Daemon:
         )
         flags = Quartz.CGEventGetFlags(event)
         if code in PROFILE_FOR_KEY and (flags & CONSIDERED) == WANTED:
+            # One attribute assignment, which is all a tap callback may cost --
+            # the system disables a tap that stalls. `drain` reads it back on
+            # the main thread within 50ms and moves the icon.
+            self.state = menubar.WORKING
             threading.Thread(
                 target=self._work,
                 args=(PROFILE_FOR_KEY[code],),
@@ -250,31 +328,64 @@ class Daemon:
         return event
 
     def run(self) -> int:
-        self.tap = Quartz.CGEventTapCreate(
-            Quartz.kCGSessionEventTap,
-            Quartz.kCGHeadInsertEventTap,
-            Quartz.kCGEventTapOptionDefault,
-            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
-            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
-            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseUp),
-            self.on_event,
-            None,
-        )
-        if not self.tap:
-            self.log(
-                "! could not create the event tap. Grant Accessibility to the "
-                "app running this (Terminal, iTerm, ...) in System Settings > "
-                "Privacy & Security > Accessibility, then start it again."
-            )
-            return 1
-
-        source = Quartz.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+        # The process has to be an application, not just a run loop.
+        #
+        # Opening an application that is *already running* sends it an Apple
+        # Event, and an event arrives as something to be pulled off the
+        # application's own event queue -- which a bare `CFRunLoopRun` never
+        # does. So nothing answered, and double-clicking Switch.app while the
+        # daemon was running failed after the Apple Event timeout with "You
+        # can't open the application "Switch" because it is not responding"
+        # (-1712, errAETimeout). A scary dialog for a launch that had nothing
+        # to do, and it looked exactly like a broken bundle or a bad DMG.
+        #
+        # `NSApplication.run` pumps that queue and hands the event to AppKit's
+        # own handler, whose answer -- an agent with no windows has nothing to
+        # reopen -- is the right one. It runs the same main run loop, so the
+        # tap source and the publishing timer below are unaffected. Accessory
+        # policy matches LSUIElement in the bundle's Info.plist, and keeps a
+        # daemon started from a terminal out of the Dock too.
+        #
+        # Measured with two builds of this bundle: the third and every later
+        # `open` of a running daemon fails under `CFRunLoopRun` and none fails
+        # under `NSApplication.run`.
+        #
+        # It is created before the tap, not after, because it is now also what
+        # keeps a daemon with no permission alive: without a tap there is
+        # nothing to listen with, but there is still an icon to show and a
+        # System Settings pane to send the user to.
+        app = NSApplication.sharedApplication()
+        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         loop = Quartz.CFRunLoopGetCurrent()
-        Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
-        Quartz.CGEventTapEnable(self.tap, True)
+
+        if not self.blocked:
+            self.tap = Quartz.CGEventTapCreate(
+                Quartz.kCGSessionEventTap,
+                Quartz.kCGHeadInsertEventTap,
+                Quartz.kCGEventTapOptionDefault,
+                Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+                | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
+                | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseUp),
+                self.on_event,
+                None,
+            )
+            if self.tap:
+                source = Quartz.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+                Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
+                Quartz.CGEventTapEnable(self.tap, True)
+            else:
+                self.log(
+                    "! could not create the event tap. Grant Accessibility to the "
+                    "app running this (Terminal, iTerm, ...) in System Settings > "
+                    "Privacy & Security > Accessibility, then start it again."
+                )
+                self.blocked = True
+                self.state = menubar.BLOCKED
 
         # Results are published from the main thread; this timer is what gets
-        # them there without the worker touching AppKit.
+        # them there without the worker touching AppKit. It carries the icon
+        # too -- `drain` ends by putting the current state on it, so the same
+        # tick that publishes a capture is the one that reports it.
         Quartz.CFRunLoopAddTimer(
             loop,
             Quartz.CFRunLoopTimerCreate(
@@ -284,14 +395,27 @@ class Daemon:
             Quartz.kCFRunLoopCommonModes,
         )
 
-        self.log(
-            f"ready — ⌥⇧C for a document, ⌥⇧S for a spreadsheet"
-            f"  (inference {'on' if self.allow_inference else 'off'}, "
-            f"model {SETTINGS.model if self.allow_inference else '-'})"
-        )
+        if self.menu_bar:
+            try:
+                self.ui = menubar.StatusUI(self)
+            except Exception as exc:
+                # A missing icon is a worse daemon, not a broken one.
+                self.log(f"  ! the menu bar item could not be created: {exc!r}")
+
+        if self.blocked:
+            self.log(
+                "waiting — the hotkeys do nothing until Accessibility is granted."
+                + (" Switch is in the menu bar." if self.ui is not None else "")
+            )
+        else:
+            self.log(
+                f"ready — ⌥⇧C for a document, ⌥⇧S for a spreadsheet"
+                f"  (inference {'on' if self.allow_inference else 'off'}, "
+                f"model {SETTINGS.model if self.allow_inference else '-'})"
+            )
         self.log(f"log: {self.log.path}")
         try:
-            Quartz.CFRunLoopRun()
+            app.run()
         except KeyboardInterrupt:
             self.log("stopped")
         return 0
@@ -330,9 +454,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--quiet", action="store_true", help="log to file only")
+    parser.add_argument(
+        "--no-menu-bar",
+        action="store_true",
+        help="run without the menu bar icon",
+    )
     args = parser.parse_args(argv)
 
     log = Log(SETTINGS.log_path, echo=not args.quiet)
+    menu_bar = not args.no_menu_bar
 
     if not capture_mod.trusted():
         # Prompting is what puts this process in the Accessibility list at all.
@@ -350,19 +480,28 @@ def main(argv: list[str] | None = None) -> int:
             "Accessibility, then start it again. The grant is per application, "
             "so granting it to a terminal does not cover the bundle."
         )
-        return 1
+        # Exiting here is what this used to do, and to a user who double-clicked
+        # an application it looks exactly like a crash: no window, no icon, no
+        # message, nothing in the Dock. Staying up costs nothing and is the only
+        # way the one thing that has to happen next -- granting the permission --
+        # has somewhere to be asked for.
+        if args.once:
+            return 1
+        return Daemon(
+            args.allow_inference, log, blocked=True, menu_bar=menu_bar
+        ).run()
 
     if args.allow_inference and not SETTINGS.can_infer:
         log("! --allow-inference given but OPENAI_API_KEY is not set; staying local")
         args.allow_inference = False
 
     if args.once:
-        result, saved = run_capture(args.allow_inference, log, args.profile)
+        result, saved, _ = run_capture(args.allow_inference, log, args.profile)
         publish(result, saved, log)
         report(log, result)
         return 0 if result.rendered.text.strip() else 1
 
-    return Daemon(args.allow_inference, log).run()
+    return Daemon(args.allow_inference, log, menu_bar=menu_bar).run()
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ PyMuPDF==1.22.5
 # HTML->RTF importer.
 pyobjc-framework-Cocoa
 pyobjc-framework-Quartz
+pyobjc-framework-ApplicationServices
 
 # Embedded font tables, for recovering glyphs a PDF writer mapped to U+0000.
 fonttools
