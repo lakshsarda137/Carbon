@@ -39,7 +39,13 @@ from .pipeline import Result, process
 KEY_C = 8   # document
 KEY_S = 1   # spreadsheet
 KEY_W = 13  # a chat window
-PROFILE_FOR_KEY = {KEY_C: "document", KEY_S: "spreadsheet", KEY_W: "message"}
+KEY_D = 2   # Google Docs: the document copy plus Docs' own clipboard form
+PROFILE_FOR_KEY = {
+    KEY_C: "document",
+    KEY_S: "spreadsheet",
+    KEY_W: "message",
+    KEY_D: "docs",
+}
 WANTED = Quartz.kCGEventFlagMaskAlternate | Quartz.kCGEventFlagMaskShift
 CONSIDERED = (
     WANTED | Quartz.kCGEventFlagMaskCommand | Quartz.kCGEventFlagMaskControl
@@ -95,6 +101,8 @@ def report(log: Log, result: Result) -> None:
 
     pages = ", ".join(str(p + 1) for p in result.pages) or "-"
     kind = "rich" if r.html else "plain text only"
+    if r.docs:
+        kind += f" +docs form ({len(r.docs) // 1024}KB)"
     # The application's own account of the selection, beside ours. A short copy
     # is either a short selection or a lost tail, and only these two numbers
     # together say which -- see `Result.reported`.
@@ -189,9 +197,11 @@ def publish(
         chime("Basso")
         return
     rtf = clipboard.rtf_from_html(r.rtf_html or r.html) if r.html else None
-    clipboard.write(r.html, r.text, rtf)
+    clipboard.write(r.html, r.text, rtf, r.docs)
     if history is not None:
-        history.add(Entry(html=r.html, text=r.text, rtf=rtf, source=source))
+        history.add(
+            Entry(html=r.html, text=r.text, rtf=rtf, docs=r.docs, source=source)
+        )
     chime("Tink" if r.html else "Pop")
 
 
@@ -251,7 +261,7 @@ class Daemon:
         was given then, so a replay cannot differ from the paste it repeats.
         """
         try:
-            clipboard.write(entry.html, entry.text, entry.rtf)
+            clipboard.write(entry.html, entry.text, entry.rtf, entry.docs)
             chime("Tink" if entry.html else "Pop")
             self.log(f"  clipboard <- {entry.label}  ({entry.detail})")
         except Exception as exc:
@@ -347,7 +357,7 @@ class Daemon:
             self.log(f"  ! no menu bar item: {exc!r}")
 
         self.log(
-            f"ready — ⌥⇧C document, ⌥⇧S spreadsheet, ⌥⇧W message"
+            f"ready — ⌥⇧C document, ⌥⇧D Google Docs, ⌥⇧S spreadsheet, ⌥⇧W message"
             f"  (inference {'on' if self.allow_inference else 'off'}, "
             f"model {SETTINGS.model if self.allow_inference else '-'}, "
             f"history {self.history.limit or 'off'})"
@@ -395,13 +405,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--profile",
-        choices=("document", "spreadsheet", "message"),
+        choices=("document", "spreadsheet", "message", "docs"),
         default="document",
         help=(
             "what to optimise the copy for. A document keeps headings, lists "
             "and tables; a spreadsheet gets one row per line and no blank rows; "
             "a message is plain text with WhatsApp's own emphasis marks and "
-            "tables padded into columns."
+            "tables padded into columns; docs is the document copy plus Google "
+            "Docs' own clipboard form beside it, which Docs reads instead of "
+            "the HTML (tab stops, column widths and spacing survive)."
         ),
     )
     parser.add_argument(

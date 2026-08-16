@@ -2406,6 +2406,131 @@ def case_small_capitals_label():
     ]
 
 
+def case_typewritten_lines():
+    """A column of amounts set in a typewriter face is placed, not wrapped.
+
+    Reported 2026-08-15 against an I-20 pasted into Google Docs: four amounts
+    arrived as "$ 67,497 $ 24,065 $" on one line. Nothing about the column is
+    drawn -- it is held apart by white space -- so its right edge is wherever
+    its own text stops, and "$     67,497" and "$     24,065" are the same six
+    digits in Courier and stop on exactly the same point. Each therefore looked
+    like a line the page had run out of room on and swallowed the one below it.
+
+    No margin can see this, which is why moving the measurement onto the column
+    (2026-08-10) did not help: the column *is* flush, because every entry in it
+    was set flush. What separates the case is the face. A face where every
+    character is one width aligns by padding with spaces, so where a line stops
+    is a fact about its text and not about the column -- the same reasoning the
+    message profile already applies to a fixed-width block.
+
+    Built rather than shipped: the two amounts are chosen to be the same number
+    of characters, which is the whole of the geometry the case turns on. The
+    control beside it is the same shape set in a proportional face, where two
+    lines tying at the margin really is a wrapped paragraph.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_typewritten.pdf"
+    doc = fitz.open()
+    # Each on its own page: the margin is measured over everything the block
+    # holds, so a wider line anywhere would move it off the amounts and the
+    # case would stop reproducing at all.
+    amounts_page = doc.new_page(width=340, height=200)
+    for i, amount in enumerate(["$     67,497", "$     24,065", "$", "$"]):
+        amounts_page.insert_text((40, 50 + i * 11), amount, fontname="cour",
+                                 fontsize=8)
+    control = doc.new_page(width=340, height=200)
+    for i, line in enumerate(["the quick brown fox jumps over", "the lazy dog"]):
+        control.insert_text((40, 50 + i * 11), line, fontname="helv", fontsize=8)
+    doc.save(str(path))
+
+    result = process(capture_page(path, 0))
+    text = result.rendered.text
+    control_text = process(capture_page(path, 1)).rendered.text
+    path.unlink(missing_ok=True)
+    amounts = [l for l in text.splitlines() if "$" in l]
+    return [
+        ("integrity holds", result.integrity_ok),
+        # Before 2026-08-15 the first two swallowed what followed them and this
+        # was a single line reading "$     67,497 $     24,065 $".
+        ("each amount keeps its own line", len(amounts) == 4),
+        ("and none of them is fused", all(l.count("$") == 1 for l in amounts)),
+        # The control: a proportional face is flowed, so two lines tying at the
+        # margin are still one paragraph.
+        ("a proportional paragraph still joins up",
+         "quick brown fox jumps over the lazy dog" in control_text),
+    ]
+
+
+def case_centred_column():
+    """A column is centred, and most of its cells cannot tell on their own.
+
+    Reported 2026-08-15 against the STAT 310 syllabus schedule pasted into
+    Google Docs: half its Text Reference column arrived centred and half flush
+    left, in one table. The page centres every one of that column's 23 lines on
+    482.81 -- but alignment was asked of each cell separately, and a cell can
+    only answer when it holds two lines that share a midpoint while disagreeing
+    about their left edge. Most of those cells hold one line, and where they
+    hold two the two are often the same width, so the left edges agree and the
+    evidence cancels. Six of twelve could answer; six could not.
+
+    The column knows what no cell in it can, which is the argument
+    `column_right` already makes about where a line was wrapped.
+
+    Built rather than shipped, so the geometry it turns on is stated here: the
+    right column's entries are centred on one midpoint and are deliberately
+    single-line, which is the case no cell can decide. The left column is set
+    flush left in the same table and must stay there -- the rule has to be
+    evidence a column supplies, not a default it applies.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_centred_column.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=420, height=220)
+    cols = [40, 260, 380]
+    rows = [40, 66, 92, 118, 144]
+    for x in cols:
+        page.draw_line((x, rows[0]), (x, rows[-1]), width=0.6)
+    for y in rows:
+        page.draw_line((cols[0], y), (cols[-1], y), width=0.6)
+    entries = [
+        ("Course intro; sets", "1.1"),
+        ("Total prob; Bayes rule", "1.4, 1.5"),
+        ("PMF; special distributions", "2.1, 2.2"),
+        ("Moment generating functions", "4.1"),
+    ]
+    mid = (cols[1] + cols[2]) / 2.0
+    for r, (lesson, reference) in enumerate(entries):
+        y = rows[r] + 17
+        page.insert_text((cols[0] + 4, y), lesson, fontsize=9)
+        # Centred on one midpoint, one line per cell: the case a cell cannot
+        # answer, because there is no second line to share a centre with.
+        width = fitz.get_text_length(reference, fontsize=9)
+        page.insert_text((mid - width / 2.0, y), reference, fontsize=9)
+    doc.save(str(path))
+
+    result = process(capture_page(path, 0))
+    html = result.rendered.html
+    centred = [
+        "text-align:center" in cell_body(html, reference)
+        for _, reference in entries
+    ]
+    flush = [
+        "text-align:center" in cell_body(html, lesson) for lesson, _ in entries
+    ]
+    path.unlink(missing_ok=True)
+    return [
+        ("integrity holds", result.integrity_ok),
+        ("the drawn grid is read as a table", result.tables == 1),
+        # Every one of these is a single-line cell, so before 2026-08-15 not one
+        # of them could be centred and all four arrived flush left.
+        ("every cell of a centred column is centred", all(centred)),
+        ("a flush-left column in the same table is not centred",
+         not any(flush)),
+    ]
+
+
 def case_divider_through_a_space():
     """A rule between two cells passes through the space, not between glyphs.
 
@@ -2743,6 +2868,308 @@ def case_message_profile():
     return checks
 
 
+def case_docs_profile():
+    """Google Docs' own clipboard form, beside the document copy, on ⌥⇧D.
+
+    Docs translates pasted HTML into a private model and drops what that model
+    has no slot for -- every Docs row in CLAUDE.md's facts table. Its own copy
+    form is that model, and Docs reads it ahead of the HTML when both are
+    present. This profile writes it (`gdocs.py`); the ⌥⇧C copy is untouched.
+
+    What is asserted is what the user would look at: a résumé date lands on a
+    real right-hand tab stop at the margin; a table has a paragraph on either
+    side (the server refuses one that does not); column widths are stated in
+    points, fixed; and the characters carried are the rich form's, in order.
+    Verified in Docs by pasting, 2026-08-15, on seven test_cases pages.
+    """
+    import json
+
+    from switch import daemon as daemon_mod
+    from switch import gdocs
+    from switch.emit import html_text
+    from switch.model import fold
+
+    cases = Path(__file__).resolve().parent.parent / "test_cases"
+    resume = cases / "resume.pdf"
+    grade = cases / "Grade - 12 - 1st Semester Syllabus - 2024-25.pdf"
+    iltm = cases / "ILTM Asia Pacific 2026 VIP MEDIA PROGRAMME Final  (1).pdf"
+    if not (resume.exists() and grade.exists() and iltm.exists()):
+        return [("test_cases present", True)]
+
+    checks = [("⌥⇧D is the docs profile",
+               daemon_mod.PROFILE_FOR_KEY[daemon_mod.KEY_D] == "docs")]
+
+    def model(path, page):
+        r = process(capture_page(path, page), profile="docs")
+        d = r.rendered.docs
+        if not d:
+            return r, None, "", None
+        pairs = gdocs.read_custom_data(d)
+        outer = json.loads(pairs[gdocs.SLICE_MIME])
+        resolved = json.loads(outer["data"])["resolved"]
+        slices = {x["stsl_type"]: x["stsl_styles"] for x in resolved["dsl_styleslices"]}
+        return r, resolved, resolved["dsl_spacers"], slices
+
+    plain = process(capture_page(resume, 0))
+    r, resolved, text, slices = model(resume, 0)
+    checks.append(("document profile carries no Docs form", plain.rendered.docs is None))
+    checks.append(("docs profile carries one", r.rendered.docs is not None))
+    checks.append(("docs profile renders the same HTML as ⌥⇧C",
+                   r.rendered.html == plain.rendered.html))
+    if resolved is None:
+        return checks + [("Docs form built", False)]
+    stops = [
+        t for ps in slices["paragraph"] if ps
+        for t in ps["ps_ts"]["cv"]["opValue"]
+    ]
+    checks.append(("a right-hand tab stop sits on the right margin (468pt)",
+                   any(t["tbs_al"] == 2 and abs(t["tbs_of"] - 468.0) < 0.6 for t in stops)))
+    checks.append(("a résumé date follows a tab on its own line",
+                   "\tDec 2025 \u2013 Present\n" in text))
+    checks.append(("every paragraph end carries a paragraph style",
+                   all(slices["paragraph"][i] is not None
+                       for i, ch in enumerate(text) if ch == "\n")))
+    stripped = "".join(c for c in text if c not in "\x10\x11\x12\x1c\x0b")
+    checks.append(("the characters carried are the rich form's, in order",
+                   fold(stripped) == fold(html_text(r.rendered.html))))
+    checks.append(("bullets are lists, not literal markers",
+                   any(ls and ls.get("ls_id") for ls in slices["list"])
+                   and "\u2022" not in stripped))
+
+    r, resolved, text, slices = model(grade, 1)
+    checks.append(("a table is not the first thing in the payload",
+                   bool(text) and not text.startswith("\x10")))
+    checks.append(("a table is followed by a paragraph",
+                   "\x11\n\n" in text or ("\x11" in text and not text.endswith("\x11\n"))))
+    checks.append(("every cell carries a cell style",
+                   text.count("\x1c") == sum(1 for c in slices["cell"] if c) > 0))
+    checks.append(("every row carries a row style",
+                   text.count("\x12") == sum(1 for c in slices["row"] if c) > 0))
+
+    r, resolved, text, slices = model(iltm, 0)
+    tbls = [t for t in slices["tbl"] if t]
+    cols = tbls[0]["tbls_cols"]["cv"]["opValue"] if tbls else []
+    checks.append(("column widths are fixed points summing to the body width",
+                   bool(cols) and all(c["col_wt"] == 0 for c in cols)
+                   and abs(sum(c["col_wv"] for c in cols) - 468.0) < 1.0))
+    checks.append(("the time column is the narrow one",
+                   bool(cols) and cols[0]["col_wv"] < cols[-1]["col_wv"] / 3))
+    # A merged day-header row: the spanning cell says so and the cell it
+    # covers is still there, empty, with both spans 0. Without the covered
+    # cell Docs draws the header short and the row ragged.
+    rows = [row for row in text.split("\x12")[1:]] if "\x10" in text else []
+    cell_styles = [c for c in slices["cell"] if c]
+    checks.append(("every table row carries the same number of cells",
+                   bool(rows) and len({row.count("\x1c") for row in rows}) == 1))
+    checks.append(("a merged row is a spanning cell plus a covered one",
+                   any(c["cell_cs"] == 2 for c in cell_styles)
+                   and any(c["cell_cs"] == 0 and c["cell_rs"] == 0 for c in cell_styles)))
+    rule_slots = [i for i, x in enumerate(slices["horizontal_rule"]) if x is not None]
+    checks.append(("a rule between blocks is a border, a rule before a table is Docs' own",
+                   all(text[i] == "-" for i in rule_slots)
+                   and any(ps and ps.get("ps_bt") for ps in slices["paragraph"])))
+    return checks
+
+
+def case_inset_cell_edges():
+    """A Word table whose column dividers start a cell margin below each rule.
+
+    Word draws each row's cell borders on their own, and on this timetable
+    every divider begins 5.3pt (its default 0.08in cell margin) below the row's
+    top rule and meets the bottom rule exactly. Requiring both ends within 2pt
+    made every row its own one-row grid, and a fully ruled five-row table
+    pasted as loose lines -- on both routes, since the HTML never saw a table.
+
+    The bridging test now bounds the widest undrawn stretch of the band by
+    that margin (`BRIDGE_INSET`) instead. Measured over 7,343 ruled pages: no
+    page loses a table or a row; 1,925 pages that had none gain one, almost
+    all Cambridge mark schemes drawn the same way. Two totals blocks under a
+    Common Data Set table, whose edges reach both rules in pieces 35pt apart,
+    stay separate -- that is the hole bound doing its job.
+    """
+    import re
+
+    cases = Path(__file__).resolve().parent.parent / "test_cases"
+    grade = cases / "Grade - 12 - 1st Semester Syllabus - 2024-25.pdf"
+    if not grade.exists():
+        return [("test_cases present", True)]
+    r = process(capture_page(grade, 4))
+    rows = [len(re.findall(r"<tr>", t)) for t in re.findall(r"<table.*?</table>", r.rendered.html, re.S)]
+    checks = [
+        ("page 5 is read as one drawn table", r.tables == 1),
+        ("with its five rows", rows == [5]),
+        ("and six columns", bool(rows) and len(re.findall(r"<td", re.findall(r"<tr>.*?</tr>", r.rendered.html, re.S)[0])) == 6),
+        ("nothing left flat", not any("left flat" in w for w in r.warnings)),
+    ]
+    cds = Path.home() / "Downloads" / "common_data_set.pdf"
+    if cds.exists():
+        r2 = process(capture_page(cds, 2))
+        counts = [len(re.findall(r"<tr>", t)) for t in re.findall(r"<table.*?</table>", r2.rendered.html, re.S)]
+        checks.append(("a totals block under a table does not fuse into it (two tables, not one)",
+                       r2.tables == 2 and max(counts) <= 9))
+    return checks
+
+
+def case_column_layout():
+    """Side-by-side stacks laid out as columns, on the docs route only.
+
+    The syllabus's contact block is two independent stacks; read as pairs, the
+    second line of OFFICE HOURS and of DROP-IN STUDY landed at the left margin
+    (the screenshot that started this). On the docs profile the region is now
+    one borderless table with a cell per column, each cell a document, judged
+    on evidence the pairs form cannot use: a right-only row or a wrapped
+    continuation inside a column (`columns.py`).
+
+    What must *not* become columns is asserted just as hard: the arrival card
+    (pairs with left-only rows -- its values changed weight and colour under
+    their labels, so nothing wraps), a list marker beside its wrapped item,
+    and a region whose words would not fit the width Docs gives the column
+    (the 1366pt bank statement's header). And ⌥⇧C is untouched.
+    """
+    import re
+
+    cases = Path(__file__).resolve().parent.parent / "test_cases"
+    syllabus = cases / "STAT 310 Syllabus Spring 2026.pdf"
+    card = cases / "SGArrivalCard_280620261626.pdf"
+    constitution = cases / "Constitution_2025_-_2026_[Amendment].pdf"
+    bank = cases / "AU Bank Statement Dec24.pdf"
+    if not all(p.exists() for p in (syllabus, card, constitution, bank)):
+        return [("test_cases present", True)]
+
+    def layout_tables(html):
+        return [
+            t for t in re.findall(r"<table.*?</table>", html, re.S)
+            if 'border="0"' in t and "<p" in t
+        ]
+
+    def cells(table):
+        return [re.sub(r"<[^>]+>", " ", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", table, re.S)]
+
+    r = process(capture_page(syllabus, 0), profile="docs")
+    tables = layout_tables(r.rendered.html)
+    checks = [("the syllabus contact block is one column region", len(tables) == 1)]
+    if tables:
+        left, right = cells(tables[0])[:2]
+        checks.append(("its right cell holds the right stack, wraps and all",
+                       all(k in right for k in ("TA", "FFICE", "OURS", "exam days", "ROP", "sions"))))
+        checks.append(("its left cell holds the left stack",
+                       "NSTRUCTOR" in left and "OCATION" in left and "TA" not in left.split("NSTRUCTOR")[0]))
+    checks.append(("Unit 4 keeps its indent as a paragraph",
+                   bool(re.search(r"<p[^>]*margin-left:2[12](\.\d)?pt[^>]*>(<[^>]+>)*Unit 4", r.rendered.html))))
+    plain = process(capture_page(syllabus, 0))
+    checks.append(("⌥⇧C is unchanged: no column region on the document profile",
+                   not layout_tables(plain.rendered.html)))
+    r = process(capture_page(card, 1), profile="docs")
+    checks.append(("the arrival card stays pairs (values under labels are not wraps)",
+                   not layout_tables(r.rendered.html)))
+    r = process(capture_page(constitution, 3), profile="docs")
+    checks.append(("a hanging list marker is not a column",
+                   not layout_tables(r.rendered.html)))
+    r = process(capture_page(bank, 0), profile="docs")
+    checks.append(("a region whose words would not fit its Docs column is kept as rows",
+                   any("kept as rows" in w for w in r.warnings) and not layout_tables(r.rendered.html)))
+
+    # The live capture that failed: a drag down page 5, pointer never right of
+    # the "B+" it ended on. `confine_to_column` dropped `F [0, 60)` and
+    # ". For" as a column the pointer never entered -- eleven characters, and
+    # the grade scale came out four columns wide.
+    import fitz
+    from switch.evidence import extract_runs
+
+    # The drag went from the top-left corner to the centred page number, so
+    # the pointer's extent ends at x=300 and the corridor at x=430 was never
+    # crossed. Old rule: 1722 of 1733. Now: 1733.
+    doc = fitz.open(str(syllabus))
+    runs = extract_runs(doc, 4)
+    number = [r for r in runs if r.text.strip() == "5"][-1]
+    drag = process(_drag_capture(
+        syllabus, 4, (10, 10),
+        (number.bbox[2], (number.bbox[1] + number.bbox[3]) / 2),
+        capture_page(syllabus, 4).text,
+    ), profile="docs")
+    checks.append(("a drag down page 5 keeps the last grade column and the end of the sentence",
+                   "F [0, 60)" in drag.rendered.text and ". For example" in drag.rendered.text
+                   and drag.recovered >= drag.reported))
+    grade = [t for t in layout_tables(drag.rendered.html) if "A+" in t]
+    checks.append(("and the grade scale is five columns",
+                   bool(grade) and len(cells(grade[0])) == 5))
+    return checks
+
+
+def case_faces_and_scripts():
+    """The face and size the file states, on the pages that showed otherwise.
+
+    The syllabus is set in NimbusSanL, a Helvetica clone MuPDF flags serif, and
+    pasted in Times New Roman on every route. The I-20's typewritten values are
+    `CourierNewPSMT`; the Docs form matched names with spaces and fell to
+    Arial. And its 8pt "CONTINUED ATTENDANCE" arrived as a superscript, riding
+    on a lone 10pt space -- a script needs text to ride on.
+    """
+    import re
+
+    from switch.gdocs import _font_name
+
+    cases = Path(__file__).resolve().parent.parent / "test_cases"
+    syllabus = cases / "STAT 310 Syllabus Spring 2026.pdf"
+    i20 = cases / "i20.pdf"
+    if not (syllabus.exists() and i20.exists()):
+        return [("test_cases present", True)]
+    checks = [
+        ("CourierNew reaches Docs as Courier New",
+         _font_name("'CourierNew', 'SF Mono', Menlo, monospace") == "Courier New"),
+        ("Times reaches Docs as Times New Roman",
+         _font_name("'Times', 'Times New Roman', Times, serif") == "Times New Roman"),
+    ]
+    r = process(capture_page(syllabus, 0))
+    stacks = re.findall(r"font-family:&#x27;NimbusSanL&#x27;, &#x27;([^&]+)&#x27;", r.rendered.html)
+    checks.append(("NimbusSanL falls back to a sans face, not Times",
+                   bool(stacks) and all(s == "Helvetica Neue" for s in stacks)))
+    r = process(capture_page(i20, 0))
+    checks.append(("no run on the I-20 is a superscript",
+                   "vertical-align:super" not in r.rendered.html))
+    i = r.rendered.html.find("CONTINUED ATTENDANCE")
+    checks.append(("CONTINUED ATTENDANCE is set at its own 8pt",
+                   i > 0 and "font-size:8.0pt" in r.rendered.html[max(0, i - 400):i]))
+
+    # Page 3: two columns of run-in-headed paragraphs a blank line apart. The
+    # line before AUTHORIZATION reaches the column edge and its next word is
+    # long, so the margin test read a wrap; the blank line says otherwise.
+    r = process(capture_page(i20, 2), profile="docs")
+    paras = re.findall(r"<p[^>]*>(.*?)</p>", r.rendered.html, re.S)
+    starts = [re.sub(r"<[^>]+>", "", x)[:30] for x in paras]
+    checks.append(("AUTHORIZATION TO RELEASE opens its own paragraph",
+                   any(x.startswith("AUTHORIZATION TO RELEASE") for x in starts)))
+    checks.append(("so does ENDORSEMENT OF PAGE 2",
+                   any(x.startswith("ENDORSEMENT OF PAGE 2") for x in starts)))
+
+    # And the capture that lost the top of the left column: a click mid-page,
+    # then select-all, then the hotkey -- a stale drag naming three quarters
+    # of what Preview reported. 5417 of 7257 came back; the report is larger
+    # than the drag by far more than Preview's own noise, so the drag is not
+    # believed and the exact rung answers.
+    import fitz
+    from switch.evidence import extract_runs
+
+    doc = fitz.open(str(i20))
+    rect = doc[2].rect
+    mid = next(x for x in extract_runs(doc, 2) if "consular officer for a new" in x.text)
+    stale = process(_drag_capture(
+        i20, 2, (mid.bbox[0] + 1, (mid.bbox[1] + mid.bbox[3]) / 2),
+        (rect.width - 10, rect.height - 10), capture_page(i20, 2).text,
+    ), profile="docs")
+    checks.append(("a stale drag naming three quarters of the report is not believed",
+                   stale.recovered == stale.reported and "drag-geometry" not in stale.layers
+                   and stale.rendered.text.startswith("Department of Homeland Security")))
+    part = capture_between(i20, 2, "consular officer for a new", "Page 3 of 3").text
+    real = process(_drag_capture(
+        i20, 2, (mid.bbox[0] + 1, (mid.bbox[1] + mid.bbox[3]) / 2),
+        (rect.width - 10, rect.height - 10), part,
+    ), profile="docs")
+    checks.append(("a real partial drag with a matching report still takes the drag route",
+                   "drag-geometry" in real.layers and real.recovered >= real.reported))
+    return checks
+
+
 CASES = [
     ("cell typography", case_cell_typography),
     ("block wide column", case_block_wide_column),
@@ -2761,8 +3188,14 @@ CASES = [
     ("page border lattice", case_page_border_lattice),
     ("spreadsheet profile", case_spreadsheet_profile),
     ("message profile", case_message_profile),
+    ("docs profile", case_docs_profile),
+    ("inset cell edges", case_inset_cell_edges),
+    ("column layout", case_column_layout),
+    ("faces and scripts", case_faces_and_scripts),
     ("banded table", case_banded_table),
     ("cells hold documents", case_table_cells),
+    ("centred column", case_centred_column),
+    ("typewritten lines", case_typewritten_lines),
     ("ordered list", case_ordered_list),
     ("numbered heading", case_numbered_heading),
     ("nested lists", case_nested_lists),

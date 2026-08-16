@@ -43,6 +43,8 @@ class Entry:
     html: str
     text: str
     rtf: bytes | None = None
+    # Google Docs' own form, when the copy was made on the docs profile.
+    docs: bytes | None = None
     # The document it came from, for telling two similar copies apart.
     source: str = ""
     at: float = field(default_factory=time.time)

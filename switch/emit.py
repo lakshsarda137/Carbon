@@ -49,6 +49,10 @@ class Rendered:
     added_markers: str = ""
     warnings: list[str] = field(default_factory=list)
     integrity_ok: bool = True
+    # Google Docs' own clipboard form (`gdocs.py`), only on the `docs` profile.
+    # One more representation beside HTML, RTF and plain (C3); Docs takes it
+    # in preference to the HTML, every other destination never sees it.
+    docs: bytes | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +65,7 @@ class Rendered:
 # fallback decides what the reader sees when the embedded font is unavailable.
 _KNOWN_SANS = re.compile(
     r"^(lato|helvetica|arial|roboto|opensans|montserrat|calibri|verdana|tahoma|"
+    r"nimbussan|nimbussanl|texgyreheros|liberationsans|freesans|dejavusans|"
     r"futura|gill|franklin|avenir|inter|poppins|nunito|raleway|ubuntu|lucida|"
     r"dejavusans|liberationsans|sourcesans|notosans|segoe|leaguegothic|oswald|"
     r"museo|proximanova|circular|graphik|gotham|myriad|frutiger|univers)",
@@ -385,6 +390,11 @@ def _centred_lines(lines: list[Line]) -> bool:
     lines = [l for l in lines if l.runs and l.text.strip()]
     if len(lines) < 2:
         return False
+    return _shares_centre(lines)
+
+
+def _shares_centre(lines: list[Line]) -> bool:
+    """The measurement itself, over whatever set of lines it is handed."""
     size = max(
         (r.size for l in lines for r in l.runs if r.text.strip()), default=10.0
     )
@@ -507,6 +517,8 @@ def _cell_html(
     colspan: int = 1,
     width: float | None = None,
     nowrap: bool = False,
+    column_centred: bool = False,
+    layout: str = "",
 ) -> tuple[str, str, str, str]:
     """One cell. Returns (html, plain text, characters dropped, markers added).
 
@@ -528,6 +540,14 @@ def _cell_html(
     # saying it has none: the destination supplies its own default and the
     # table arrives ruled, which is a grid the document never drew.
     style["border"] = "1px solid #808080" if ruled else "hidden"
+    # A layout column claims a position: its first cell opens at the margin
+    # and its last closes on it (`_edge_padding`).
+    if layout:
+        style["padding-top"] = style["padding-bottom"] = "0"
+        if layout in ("first", "only"):
+            style["padding-left"] = "0"
+        if layout in ("last", "only"):
+            style["padding-right"] = "0"
     # An empty cell has no text to sit behind, so its own row's extent stands in.
     # A checkbox column is empty by design, and leaving it unpainted punched a
     # white hole through the middle of every banded row.
@@ -559,7 +579,7 @@ def _cell_html(
         shading,
         min(l.bbox[0] for l in cell),
         None,
-        centred=_centred_lines(cell),
+        centred=_centred_lines(cell) or column_centred,
     )
     return (
         f"<td{span}{_style_attr(style)}>" + "".join(parts) + "</td>",
@@ -601,6 +621,31 @@ def _wraps(cell: list[Line], right: float | None) -> bool:
     )
 
 
+def _centred_columns(t: Table) -> list[bool]:
+    """Which columns the document centred, asked of the column not the cell.
+
+    `_centred_lines` needs two lines that share a midpoint and disagree about
+    their left edge. A cell often supplies neither: most cells of a reference
+    column hold one line, and where they hold two the two are frequently the
+    same width, so the left edges agree and the evidence cancels. The syllabus
+    schedule's Text Reference column is centred throughout -- all 23 of its
+    lines sit on 482.81 -- and asked cell by cell only 6 of 12 could tell,
+    so half the column arrived centred and half flush left in one paste.
+
+    The column knows what no cell in it can, which is the same argument
+    `column_right` already makes about where a line was wrapped: alignment is
+    set on the column, so that is the population to measure it over.
+
+    Read as evidence a cell may *appeal to*, never as one that overrules it --
+    a column whose entries are all one width says nothing either way, and a
+    column of flush-left entries shares its left edge and so answers no.
+    """
+    return [
+        _centred_lines([l for row in t.cells if col < len(row) for l in row[col]])
+        for col in range(t.n_cols)
+    ]
+
+
 def _unwrapped_columns(t: Table, column_right: list[float]) -> list[bool]:
     """Which columns the document never wrapped, and so must not wrap here.
 
@@ -636,6 +681,7 @@ def _table_html(
     scale: float = 1.0,
     shading: "Shading | None" = None,
     span: float | None = None,
+    left_origin: float | None = None,
 ) -> tuple[str, str, str, str]:
     """A table, and the tab-separated form of the same cells.
 
@@ -645,7 +691,7 @@ def _table_html(
     """
     # Borders are drawn only where the document drew them. A banded table carries
     # its rows as colour; ruling it as well would add a grid it does not have.
-    ruled = t.method != "banded"
+    ruled = t.method not in ("banded", "columns")
     # Where each column ends, over the whole table. A cell's own lines cannot
     # say: the longest of them defines the edge and so is flush with it by
     # construction, which reads as a line the page broke. The column wraps every
@@ -655,7 +701,17 @@ def _table_html(
             default=0.0)
         for col in range(t.n_cols)
     ]
+    if t.method == "columns" and t.widths and t.bbox[2] > t.bbox[0]:
+        # A layout column's edge is the corridor beside it, which is measured;
+        # its own widest line is flush with itself, and three grade ranges of
+        # one width fused into a paragraph judged against that.
+        edge, width = t.bbox[0], t.bbox[2] - t.bbox[0]
+        column_right = []
+        for share in t.widths:
+            edge += width * share / 100.0
+            column_right.append(edge)
     nowrap = _unwrapped_columns(t, column_right)
+    centred = _centred_columns(t)
     rows, lines = [], []
     dropped = added = ""
     for i, row in enumerate(t.cells):
@@ -677,12 +733,18 @@ def _table_html(
         cells = []
         texts = []
         for col, cell in enumerate(row):
+            layout = ""
+            if t.method == "columns":
+                layout = ("only" if len(row) == 1 else "first" if col == 0
+                          else "last" if col == len(row) - 1 else "between")
             html, text, drop, add = _cell_html(
                 cell, ruled, scale, shading, box, t.marks,
                 column_right[col] if col < len(column_right) else None,
                 1,
                 t.widths[col] if col < len(t.widths) else None,
                 col < len(nowrap) and nowrap[col],
+                col < len(centred) and centred[col],
+                layout,
             )
             cells.append(html)
             texts.append(text.strip())
@@ -698,6 +760,8 @@ def _table_html(
     # matches nothing on the page it came from.
     if span and span > 0 and t.bbox[2] > t.bbox[0]:
         style["width"] = f"{min(100.0, (t.bbox[2] - t.bbox[0]) / span * 100):.0f}%"
+    if left_origin is not None and t.bbox[0] - left_origin > 1.0:
+        style["margin-left"] = f"{(t.bbox[0] - left_origin) * scale:.1f}pt"
     return (
         f'<table border="{1 if ruled else 0}"{_style_attr(style)}>'
         + "".join(rows)
@@ -1696,7 +1760,12 @@ def _flow(
             continue
 
         if isinstance(b, Table):
-            html, text, dropped, added = _table_html(b, scale, shading, span)
+            html, text, dropped, added = _table_html(
+                b, scale, shading, span,
+                # A layout table opens where its columns open. A drawn table
+                # keeps its width claim only; its indent was never measured.
+                left_origin if b.method == "columns" else None,
+            )
             html_parts.append(spaced(html, start))
             text_parts.append(text)
             dropped_total += dropped

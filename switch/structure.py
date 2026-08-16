@@ -92,6 +92,11 @@ def script_beside(prev: Line, line: Line) -> str:
     """
     if not prev.runs or not line.runs:
         return ""
+    # A script rides on text. An empty paragraph mark -- a lone space, set at
+    # the mark's own larger size -- is not text to ride on: the I-20's 8pt
+    # "CONTINUED ATTENDANCE" beside a 10pt space arrived as a superscript.
+    if not prev.text.strip() or not line.text.strip():
+        return ""
     if line.size > prev.size * SCRIPT_MAX_SIZE_RATIO:
         return ""
     overlap = min(prev.bbox[3], line.bbox[3]) - max(prev.bbox[1], line.bbox[1])
@@ -1020,6 +1025,26 @@ def _first_word_width(line: Line) -> float:
     return 0.0
 
 
+def _typewritten(line: Line) -> bool:
+    """Whether this line is set in a face where every character is one width.
+
+    Such a line is *placed*, not flowed: its content is aligned by padding it
+    with spaces, so where it ends is a fact about the text rather than about
+    the column it sits in. The I-20's amounts are set that way -- "$     67,497"
+    and "$     24,065" are the same six digits in Courier and so end on exactly
+    the same point, 290.0, which is also the widest anything in that column
+    reaches. Each therefore read as a line the page had broken and swallowed the
+    one below it, and four amounts pasted as "$ 67,497 $ 24,065 $".
+
+    No margin measured off the column can see this: the column *is* flush,
+    because every entry in it was set flush. What separates the case is the
+    face, and the same doctrine already governs the message profile -- inside a
+    fixed-width block the page's own line breaks are the truth.
+    """
+    real = [r for r in line.runs if r.text.strip()]
+    return bool(real) and all(r.mono for r in real)
+
+
 def _continues_at(current: list[Line]) -> float:
     """Where a wrapped line of this block has to begin.
 
@@ -1040,6 +1065,29 @@ def _continues_at(current: list[Line]) -> float:
     """
     text = [l for l in current if not _BARE_MARKER.match(l.text.strip())]
     return min(l.bbox[0] for l in (text or current))
+
+
+# White beyond a block's own line pitch that reads as a blank line: more than
+# half the type size of extra white between two lines.
+BLANK_LINE_EMS = 0.6
+
+
+def _usual_gap(lines: list[Line]) -> float | None:
+    """The median white between consecutive lines that follow one another."""
+    # Boxes of consecutive lines routinely overlap by a point or two (ascent
+    # meets descent), so the usual gap is often negative; it is still the
+    # pitch, and it is what a blank line is measured from.
+    # Only pairs where the second line is *below* the first: two pieces of one
+    # visual line (a bullet and its text) are not a gap.
+    gaps = sorted(
+        b.bbox[1] - a.bbox[3]
+        for a, b in zip(lines, lines[1:])
+        if b.bbox[1] > (a.bbox[1] + a.bbox[3]) / 2.0
+        and b.bbox[1] - a.bbox[3] < 3.0 * max(a.size, b.size, 1.0)
+    )
+    if not gaps:
+        return None
+    return gaps[len(gaps) // 2]
 
 
 def build_paragraphs(
@@ -1085,10 +1133,25 @@ def build_paragraphs(
     current: list[Line] = [lines[0]]
     # Whether the line being built already runs to a tab stop.
     tabbed = False
+    # The block's usual white between consecutive lines. A blank line is white
+    # beyond that, whatever the face: the I-20's 8pt paragraphs sit 1pt apart
+    # inside and 10pt apart between, which `LEADING_FACTOR` (an absolute
+    # multiple of the size) does not see, while double-spaced prose has 10pt
+    # everywhere and must not be cut into lines.
+    pitch = _usual_gap(lines)
 
     for prev, line in zip(lines, lines[1:]):
         gap = line.bbox[1] - prev.bbox[3]
         leading = max(prev.size, line.size)
+        own = _usual_gap(current) if len(current) > 1 else pitch
+        # Beyond the block's own pitch *and* at least half a line of white in
+        # its own right: a solution set whose display formulae push line boxes
+        # apart has a negative pitch and 2.6pt of white read as a blank line.
+        blank_line = (
+            own is not None
+            and gap > own + BLANK_LINE_EMS * leading
+            and gap > 0.5 * leading
+        )
 
         # A line was broken by the page when the next word could not have fitted
         # after it -- which is the whole of what "reaches the right margin"
@@ -1100,7 +1163,7 @@ def build_paragraphs(
         room = width * FULL_LINE_SLACK
         if wrapped:
             room = max(room, min(_first_word_width(line), width * MAX_WORD_SHARE))
-        prev_full = prev.bbox[2] >= right_margin - room
+        prev_full = prev.bbox[2] >= right_margin - room and not _typewritten(prev)
         marker = _starts_list(line)
 
         # Pieces sharing a baseline are one visual line, whatever separates them
@@ -1137,6 +1200,9 @@ def build_paragraphs(
             tabbed
             or starts_bold_label(line)
             or gap > leading * LEADING_FACTOR
+            # A wrapped continuation never sits a blank line below the line it
+            # continues, whatever the next word's width says about the margin.
+            or blank_line
             or _style_of(prev) != _style_of(line)
             or bool(marker)
             # A line that stops short of the right margin was ended by its
@@ -1389,6 +1455,14 @@ def _extent_groups(horizontals) -> list[list[tuple[float, float, float]]]:
 # A cell has a left edge and a right edge. One vertical alone is a page border
 # or a margin rule, and it runs past whatever the table is.
 MIN_BRIDGING_VERTICALS = 2
+# Word's default cell margin, 0.08in. Word draws each row's cell borders
+# separately, and on the documents measured the column dividers begin that far
+# below the row's top rule (5.3pt on a timetable, 5.9pt on a Cambridge mark
+# scheme) and meet the bottom rule exactly. An edge may miss one rule by up to
+# one and a half of these; a miss of 19pt or more, seen where a totals block
+# sits under a table, is a different edge.
+WORD_CELL_MARGIN = 5.76
+BRIDGE_INSET = 1.5 * WORD_CELL_MARGIN
 
 
 def _bridged(verticals, left: float, right: float, upper: float, lower: float) -> bool:
@@ -1403,13 +1477,36 @@ def _bridged(verticals, left: float, right: float, upper: float, lower: float) -
 
     Counted by distinct x: a border drawn as several collinear segments is still
     one edge.
+
+    An edge must meet one rule and leave no stretch of the band wider than
+    `BRIDGE_INSET` undrawn. Demanding both ends within 2pt made every row of a
+    Word table whose dividers start a cell margin below the row rule its own
+    one-row grid, and the table came out as loose lines. Allowing any
+    *fraction* of the row instead fused a totals block into the table above
+    it: its edges covered three quarters of the gap band in pieces 35pt apart.
+    The inset is a physical quantity, and it bounds the holes too.
     """
-    xs = {
-        round(x, 1)
-        for x, y0, y1 in verticals
-        if left - 2 <= x <= right + 2 and y0 <= upper + 2 and y1 >= lower - 2
-    }
-    return len(xs) >= MIN_BRIDGING_VERTICALS
+    families: dict[float, list[tuple[float, float]]] = {}
+    for x, y0, y1 in verticals:
+        if left - 2 <= x <= right + 2 and y1 > upper and y0 < lower:
+            families.setdefault(round(x, 1), []).append((y0, y1))
+    bridging = 0
+    for segments in families.values():
+        # The widest stretch of the band this edge leaves undrawn, counting the
+        # two ends. Pieces that reach both rules with a 35pt hole between them
+        # (a totals column under a table) are two edges; an edge starting a
+        # cell margin below the rule and running to the next is one.
+        gaps, reached = [], upper
+        for y0, y1 in sorted(segments):
+            gaps.append(y0 - reached)
+            reached = max(reached, y1)
+        gaps.append(lower - reached)
+        top = min(y0 for y0, _ in segments)
+        bottom = max(y1 for _, y1 in segments)
+        meets_one = top <= upper + 2 or bottom >= lower - 2
+        if meets_one and max(gaps) <= BRIDGE_INSET:
+            bridging += 1
+    return bridging >= MIN_BRIDGING_VERTICALS
 
 
 def _stroked_lattices(rules, base: float) -> list[Lattice]:

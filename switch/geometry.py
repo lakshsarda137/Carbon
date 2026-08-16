@@ -305,6 +305,25 @@ def confine_to_column(runs: list, x0: float, x1: float) -> list:
     if not on_left and x0 < cut:
         return runs  # the drag crossed the corridor: it wanted both sides
 
+    # The side being dropped must be a column, not the tails of rows. On a
+    # syllabus the corridor sat between a five-column grade scale and its last
+    # column, and the "column" the pointer never entered was `F [0, 60)` and
+    # the end of one sentence -- each on a row the near side also occupies.
+    # Dropping them lost eleven characters of a selection that had nothing
+    # two-column about it. The remittance stub's far column is two rows too,
+    # and neither shares a baseline with anything beside it.
+    inside = [l for l in lines if l.bbox[3] > y0 and l.bbox[1] < y1]
+    near = [l for l in inside if (((l.bbox[0] + l.bbox[2]) / 2.0) <= cut) == on_left]
+    far = [l for l in inside if l not in near]
+
+    def beside(l) -> bool:
+        return any(min(l.bbox[3], n.bbox[3]) - max(l.bbox[1], n.bbox[1])
+                   > 0.5 * min(l.bbox[3] - l.bbox[1], n.bbox[3] - n.bbox[1])
+                   for n in near)
+
+    if far and sum(1 for l in far if beside(l)) >= 0.5 * len(far):
+        return runs
+
     keep = []
     for run in runs:
         # Outside the corridor's own clear range there are no two sides to

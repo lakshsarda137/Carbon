@@ -18,6 +18,10 @@ from AppKit import (
 )
 from Foundation import NSData, NSMakeRange
 
+# Chrome's carrier for web custom clipboard formats; Google Docs' own copy
+# form travels inside it (`gdocs.py`).
+DOCS_TYPE = "org.chromium.web-custom-data"
+
 # Types worth preserving when we temporarily borrow the user's pasteboard.
 _RESTORE_TYPES = (
     NSPasteboardTypeString,
@@ -28,6 +32,7 @@ _RESTORE_TYPES = (
     "public.png",
     "public.tiff",
     "public.file-url",
+    DOCS_TYPE,
 )
 
 
@@ -114,8 +119,14 @@ def rtf_from_html(html: str) -> bytes | None:
         return None
 
 
-def write(html: str, text: str, rtf: bytes | None = None) -> None:
-    """Publish every representation we have, richest first."""
+def write(
+    html: str, text: str, rtf: bytes | None = None, docs: bytes | None = None
+) -> None:
+    """Publish every representation we have, richest first.
+
+    `docs` is Google Docs' own form under Chrome's custom-data type
+    (`gdocs.py`); Docs reads it ahead of the HTML, nothing else reads it at all.
+    """
     pb = _pb()
     pb.clearContents()
 
@@ -124,9 +135,13 @@ def write(html: str, text: str, rtf: bytes | None = None) -> None:
         types.append(NSPasteboardTypeHTML)
     if rtf:
         types.append(NSPasteboardTypeRTF)
+    if docs:
+        types.append(DOCS_TYPE)
     types.append(NSPasteboardTypeString)
     pb.declareTypes_owner_(types, None)
 
+    if docs:
+        pb.setData_forType_(NSData.dataWithBytes_length_(docs, len(docs)), DOCS_TYPE)
     if html:
         blob = html.encode("utf-8")
         pb.setData_forType_(

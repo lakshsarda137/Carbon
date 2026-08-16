@@ -16,6 +16,7 @@ Then select in Preview and press one of:
 | key | for | shape |
 |---|---|---|
 | **⌥⇧C** | a document — Google Docs, Word, Gmail | headings, lists, tables, section rules |
+| **⌥⇧D** | Google Docs, natively | the ⌥⇧C copy plus Docs' own clipboard form beside it: real tab stops, column widths in points, row spacing. Docs reads that form instead of the HTML; Word and Gmail still get the ⌥⇧C copy |
 | **⌥⇧S** | a spreadsheet — Sheets, Excel | one row per line, cells split on tab stops, no blank rows |
 | **⌥⇧W** | a chat window — WhatsApp | plain text, `*bold*`, and tables padded into columns |
 

@@ -212,7 +212,7 @@ def _weave_pictures(blocks: list, pictures: list) -> None:
         blocks.insert(at, picture)
 
 
-def _boxed_analysis(lines, boxes, rules, marks, bands) -> Analysis:
+def _boxed_analysis(lines, boxes, rules, marks, bands, analyser=analyse) -> Analysis:
     """Analyse a page whose content is (partly) held in drawn boxes.
 
     Each box's lines are a document of their own, laid out against the box's
@@ -248,10 +248,10 @@ def _boxed_analysis(lines, boxes, rules, marks, bands) -> Analysis:
         return sub
 
     subs = [
-        (box, absorb(analyse(inside[i], _clip_rules(rules, box.bbox), marks, bands)))
+        (box, absorb(analyser(inside[i], _clip_rules(rules, box.bbox), marks, bands)))
         for i, box in enumerate(boxes)
     ]
-    out_sub = absorb(analyse(outside, rules, marks, bands))
+    out_sub = absorb(analyser(outside, rules, marks, bands))
 
     # Boxes overlapping vertically share a band, transitively; each band
     # becomes one grid.
@@ -339,6 +339,9 @@ UNREPORTED_MAX_CHARS = 6000
 # it -- but a guard against believing a *stale* drag: one made before the user
 # selected something else with the keyboard, or in another window entirely.
 DRAG_AGREEMENT = 0.5
+# ...and how much of the report may lie outside the drag before the drag is
+# disbelieved. Preview's own noise is a few glyphs; a stale drag misses lines.
+DRAG_EXCESS = 0.15
 
 
 def _words(text: str) -> Counter:
@@ -389,7 +392,17 @@ def _drag_agrees(found: dict, index_for, reported: str) -> bool:
         for run in slice_runs(index_for(n).primary, a, b)
     ))
     shared = sum((want & got).values())
-    return shared >= DRAG_AGREEMENT * sum(want.values())
+    if shared < DRAG_AGREEMENT * sum(want.values()):
+        return False
+    # The other direction. The report may hold *less* than the drag -- Preview
+    # omits glyphs it cannot order, and on the remittance stub it left out the
+    # column the drag rightly took -- but never much more: a report a quarter
+    # larger than the region the drag names is a selection the drag did not
+    # make. A click to focus the window, then select-all, then the hotkey left
+    # a zero-length "drag" mid-page and 5417 of 7257 characters came back,
+    # with the top of the left column gone.
+    missing = sum((want - got).values())
+    return missing <= DRAG_EXCESS * sum(want.values())
 
 
 def _reported_only(runs: list[Run], text: str) -> list[Run]:
@@ -546,6 +559,11 @@ def _page_needles(cap: Capture, pages: list[int], indexes) -> dict[int, str]:
     return out
 
 
+# Above this share of a selection's extent, pictures matter more than the
+# layout Docs' own form buys, and that form is not offered (see there).
+PICTURE_SHARE_FOR_HTML = 0.25
+
+
 def process(
     cap: Capture, allow_inference: bool = False, profile: str = "document"
 ) -> Result:
@@ -554,6 +572,7 @@ def process(
     `profile` selects what the output is optimised for. "document" is the rich
     form every destination has always received. "spreadsheet" lays the same
     blocks out as rows of cells instead -- same characters, different shape.
+    "docs" is the document form plus Google Docs' own clipboard form beside it.
     """
     started = time.monotonic()
     warnings = list(cap.warnings)
@@ -713,6 +732,7 @@ def process(
     glyphs_unresolved = 0
     glyphs_model_wanted = False
     pictures_carried = 0
+    picture_share = 0.0
 
     for pageno in sorted(located):
         index, span = located[pageno]
@@ -802,10 +822,23 @@ def process(
         boxes = [
             b for b in extract_boxes(doc, pageno) if _box_covered(b, lines)
         ]
+        # Docs' own form can carry a layout table, so on that profile
+        # side-by-side stacks are laid out by their measured columns first
+        # (`columns.py`); every other profile keeps the analysis it always had.
+        analyser = analyse
+        if profile == "docs":
+            from .columns import analyse_columns
+
+            analyser = analyse_columns
+            # A drawn box beside text is a column of the same region on this
+            # route -- the I-20's Class of Admission box beside three rows of
+            # names -- so boxes are not taken apart first. Their borders are
+            # not carried; their content lands where it sits.
+            boxes = []
         if boxes:
-            analysis = _boxed_analysis(lines, boxes, rules, marks, bands)
+            analysis = _boxed_analysis(lines, boxes, rules, marks, bands, analyser)
         else:
-            analysis = analyse(
+            analysis = analyser(
                 lines, rules, marks, bands,
                 page_depths=_page_list_depths(doc, pageno, lines, marks),
             )
@@ -821,6 +854,17 @@ def process(
         if pictures:
             _weave_pictures(analysis.blocks, pictures)
             pictures_carried += len(pictures)
+            # How much of the selection is picture, for the docs profile's
+            # choice below: text extent against picture extent, on this page.
+            text_area = sum(
+                (r.x1 - r.x0) * (r.y1 - r.y0) for r in runs
+            )
+            picture_area = sum(
+                (p.bbox[2] - p.bbox[0]) * (p.bbox[3] - p.bbox[1]) for p in pictures
+            )
+            picture_share = max(
+                picture_share, picture_area / max(text_area + picture_area, 1.0)
+            )
         warnings.extend(analysis.warnings)
         analysed.append((pageno, analysis, rules, marks))
 
@@ -956,6 +1000,35 @@ def process(
         # The reconstruction cannot be trusted, so it is not offered at all.
         warnings.append(f"integrity check failed ({message}); falling back to plain text")
         rendered = Rendered(html="", text=cap.text, warnings=warnings)
+
+    if profile == "docs" and rendered.html and picture_share >= PICTURE_SHARE_FOR_HTML:
+        # Docs' own form cannot carry an image by any means a clipboard has
+        # (data URI, placeholder plus PNG, public URL: all refused -- it takes
+        # only ids of images it hosts). Where the pictures are a large part of
+        # the selection -- a diagram, an image page -- losing them costs more
+        # than the layout gains, so Docs is left the HTML, which carries them.
+        warnings.append(
+            f"Docs form not offered: pictures are {picture_share:.0%} of this "
+            "selection and Docs' own form cannot carry images; Docs will read the "
+            "HTML, which has them"
+        )
+    elif profile == "docs" and rendered.html:
+        # Built from the HTML the check above has just passed, and checked
+        # again against it (`docs_payload`). A failure here costs the payload,
+        # never the capture: the HTML beside it is exactly the ⌥⇧C copy.
+        try:
+            from .gdocs import docs_payload
+
+            rendered.docs, reason, pictures = docs_payload(rendered.html)
+        except Exception as exc:  # pragma: no cover - a format we misjudged
+            rendered.docs, reason, pictures = None, repr(exc), 0
+        if rendered.docs is None:
+            warnings.append(f"Docs form not offered: {reason}; Docs will read the HTML")
+        elif pictures:
+            warnings.append(
+                f"{pictures} picture(s) are not in the Docs form: Docs only draws "
+                "images it hosts. The HTML beside it still carries them."
+            )
 
     symbols = _emit.unrenderable(rendered.text)
     if symbols:
