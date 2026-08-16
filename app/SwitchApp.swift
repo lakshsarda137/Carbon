@@ -987,8 +987,6 @@ final class FloatingBarController {
 }
 
 private struct FloatingReadyBar: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var breathing = false
     @ObservedObject private var backendStatus = BackendStatus.shared
 
     var body: some View {
@@ -1012,14 +1010,7 @@ private struct FloatingReadyBar: View {
                         .foregroundStyle(Color.white.opacity(0.62))
                 }
                 Spacer()
-                HStack(spacing: 3) {
-                    ForEach(0..<4, id: \.self) { index in
-                        Capsule()
-                            .fill(Color.switchLime.opacity(0.85))
-                            .frame(width: 3, height: breathing ? CGFloat(7 + index * 3) : 7)
-                    }
-                }
-                .frame(width: 24, height: 24)
+                CopyPasteCue()
             }
             .padding(.horizontal, 11)
             .frame(width: 266, height: 52)
@@ -1038,11 +1029,22 @@ private struct FloatingReadyBar: View {
                 ? "Open Switch. Switch is ready. Option Shift C for documents."
                 : "Open Switch to finish Accessibility setup."
         )
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
-                breathing = true
-            }
+    }
+}
+
+private struct CopyPasteCue: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "doc.on.doc")
+                .font(.system(size: 10, weight: .semibold))
+            Image(systemName: "arrow.right")
+                .font(.system(size: 8, weight: .bold))
+                .opacity(0.55)
+            Image(systemName: "clipboard")
+                .font(.system(size: 10, weight: .semibold))
         }
+        .foregroundStyle(Color.switchLime)
+        .frame(width: 40, height: 24)
+        .accessibilityHidden(true)
     }
 }
