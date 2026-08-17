@@ -210,14 +210,32 @@ class Table:
     # box's entire content (a callout: a badge beside its text, in a frame).
     # Drawn on the table's outer edges only; the box's border, not a grid.
     border: int | None = None
+    # Text the page sets beside the table -- a drawn table on the left and a
+    # column of prose to its right (the CXO brief's TAT table). Emitted as one
+    # extra borderless cell spanning every row, because a destination cannot
+    # put a paragraph next to a table any other way, and a table inside a
+    # layout table's cell is a nesting Google Docs' own form does not carry.
+    # `beside_x0` is where that text begins, `beside_right` where the region
+    # ends; both in page points.
+    beside: list[Line] = field(default_factory=list)
+    beside_x0: float = 0.0
+    beside_right: float = 0.0
 
     @property
     def runs(self) -> list[Run]:
-        return [r for row in self.cells for cell in row for l in cell for r in l.runs]
+        return [r for row in self.cells for cell in row for l in cell for r in l.runs] + [
+            r for l in self.beside for r in l.runs
+        ]
 
     @property
     def n_cols(self) -> int:
         return max((len(r) for r in self.cells), default=0)
+
+    @property
+    def all_lines(self) -> list[Line]:
+        # Not `lines`: `_block_top` and others duck-type on that name to tell
+        # a table from a paragraph, and a table's top is its drawn edge.
+        return [l for row in self.cells for cell in row for l in cell] + list(self.beside)
 
 
 @dataclass
@@ -292,6 +310,7 @@ class BoxGrid:
                     out.extend(
                         ln for row in b.cells for c in row for ln in c
                     )
+                    out.extend(b.beside)
         return out
 
 

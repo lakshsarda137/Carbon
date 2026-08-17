@@ -109,34 +109,39 @@ trimmed standard library and every package the daemon imports, so it runs on a
 machine that has never had Python or PyMuPDF installed. Of that, 23MB is
 MuPDF's own static library and is the floor for anything built this way.
 
-It is **not yet something you can hand to a stranger**. The signature is ad-hoc,
-which is enough for the machine that built it and is refused by Gatekeeper on
-anything downloaded; distributing it needs a Developer ID certificate,
-`--options runtime` and `notarytool`. And nobody can grant Accessibility on the
-user's behalf — that is a manual step in System Settings, and there is no
-first-run screen explaining it.
+**Handing it to a tester** (ad-hoc signature, so Gatekeeper refuses a
+downloaded copy until the quarantine flag is cleared; a Developer ID and
+`notarytool` would remove that step, and would keep the Accessibility grant
+across rebuilds):
+
+```bash
+python3 package.py --universal --prefix ./build
+hdiutil create -volname Switch -srcfolder ./build/Switch.app -ov -format UDZO Switch.dmg
+```
+
+On the other Mac: drag `Switch.app` to `/Applications`, then
+`xattr -dr com.apple.quarantine /Applications/Switch.app`, open it, grant
+Accessibility (System Settings → Privacy & Security), quit and reopen. To
+update: quit the running copy (`pkill -f Switch.app`), delete the app, remove
+its Accessibility entry (every build is signed differently), then install again.
 
 ### Permission
 
 Accessibility permission attaches to the **application that launches the
-process**, not to the script. Run from a terminal, grant it to Terminal (or
-iTerm); run the bundle, grant it to `Switch.app`. Granting one does not cover
-the other.
+process**: from a terminal, grant it to Terminal (or iTerm); the bundle, to
+`Switch.app`. One does not cover the other.
 
 Two things will make a grant that looks correct fail anyway, both of which
 `package.py` now handles:
 
-- The bundle must be **signed**, even ad-hoc, and must sit somewhere Launch
-  Services scans (`~/Applications`). A build directory elsewhere is registered
-  and then ignored.
+- The bundle must be **signed**, even ad-hoc, and sit where Launch Services
+  scans (`~/Applications`); a build directory elsewhere is ignored.
 - Nothing may modify the bundle after signing. Python writing `__pycache__`
   into it breaks the code seal, and macOS will not honour a TCC grant for a
-  bundle whose seal is broken — the symptom is a permission that is granted,
-  shows as granted, and is asked for again on every launch. The launcher sets
-  `PYTHONDONTWRITEBYTECODE`.
+  broken seal — a permission granted, shown as granted, asked for again on
+  every launch. The launcher sets `PYTHONDONTWRITEBYTECODE`.
 
-The bundle is **ad-hoc signed**, so its identity changes whenever it is rebuilt,
-and a rebuild invalidates the grant. Re-granting after `package.py` is expected.
+Ad-hoc signed, so a rebuild invalidates the grant; re-grant after `package.py`.
 
 ## What it actually does
 

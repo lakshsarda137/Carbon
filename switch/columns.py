@@ -75,10 +75,28 @@ class Row:
 
 
 @dataclass
+class Opaque:
+    """The lines of one drawn table, and the table's horizontal extent.
+
+    For finding corridors a drawn table is one solid piece as wide as itself:
+    the white between its own columns is inside it and never a corridor, and
+    the white beside it is. So a table alone on its rows forms no band, and a
+    table with a column of prose beside it (the CXO brief's TAT table) forms
+    exactly one -- table on one side, prose on the other.
+    """
+
+    ids: set[int]
+    x0: float
+    x1: float
+
+
+@dataclass
 class Band:
-    kind: str  # "columns" | "flow"
+    kind: str  # "columns" | "rows" | "flow"
     rows: list[Row]
     boundaries: list[float] = field(default_factory=list)  # kind == columns
+    # (the drawn table one column holds whole, which side) -- see `_table_beside`
+    beside: tuple[Opaque, int] | None = None
 
     @property
     def lines(self) -> list[Line]:
@@ -114,11 +132,21 @@ def visual_rows(lines: list[Line]) -> list[Row]:
     return rows
 
 
-def _free(row: Row, left: float, right: float) -> list[tuple[float, float]]:
+def _spans(row: Row, solid: dict[int, Opaque]) -> list[tuple[float, float]]:
+    """A row's pieces, a drawn table's lines widened to the whole table."""
+    return sorted(
+        (solid[id(l)].x0, solid[id(l)].x1) if id(l) in solid else (l.bbox[0], l.bbox[2])
+        for l in row.lines
+    )
+
+
+def _free(
+    row: Row, left: float, right: float, solid: dict[int, Opaque] | None = None
+) -> list[tuple[float, float]]:
     """The white of a row between `left` and `right`, as intervals."""
     out = []
     cursor = left
-    for x0, x1 in row.spans:
+    for x0, x1 in (_spans(row, solid) if solid else row.spans):
         if x0 > cursor:
             out.append((cursor, x0))
         cursor = max(cursor, x1)
@@ -168,8 +196,7 @@ def _not_a_layout(rows: list[Row], per_row: list, ncols: int) -> bool:
     return False
 
 
-def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> bool:
-    """Whether the right side has a flow of its own -- see the module docstring."""
+def _per_row(rows: list[Row], boundaries: list[float]) -> list[list[list[Line]]]:
     ncols = len(boundaries) - 1
     per_row = []
     for r in rows:
@@ -177,17 +204,46 @@ def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> bool:
         for l in r.lines:
             cols[_column_of((l.bbox[0] + l.bbox[2]) / 2, boundaries)].append(l)
         per_row.append(cols)
+    return per_row
+
+
+def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> str:
+    """How the band reads -- see the module docstring.
+
+    "" -- pairs, left to the tab-stop path. "stack" -- a side has a flow of
+    its own: a row with text on the right only. "wrap" -- a line continues
+    the line above it inside its column; the same verdict, unless every row
+    is level across the gap (`_level`), which a real wrap cannot be -- a
+    continuation line has nothing beside it. `column_bands` lays a level
+    "wrap" band out **in rows**: the chemistry syllabus's two exam cards were
+    two stacks whose sides drifted, and a table of pairs at the measured
+    widths keeps them level.
+    """
+    ncols = len(boundaries) - 1
+    per_row = _per_row(rows, boundaries)
     if _not_a_layout(rows, per_row, ncols):
-        return False
+        return ""
     # A row with nothing in the first column and something further right.
     for cols in per_row:
         if not cols[0] and any(cols[1:]):
-            return True
+            return "stack"
     # A line continuing the line above it inside a left-aligned column: the
     # line above ran to the column's boundary -- close enough that the next
     # line's first word would not have fitted after it. Not "reaches the
     # widest line in the column": the widest line is flush with that by
     # construction, and "Co-Founder" under "Checkmate" read as a wrap.
+    # A continuation with nothing beside it (the arrival card's two-line
+    # questions, answered once each) is a real wrap and a stack; one that
+    # sits on a level row with a partner across the gap is the column's own
+    # longest line reaching its own edge -- pairs, not a stack.
+    lonely = {
+        id(l)
+        for cols in per_row
+        if sum(1 for c in cols if c) == 1
+        for c in cols
+        for l in c
+    }
+    verdict = ""
     for c in range(ncols):
         stack = [cols[c] for cols in per_row if cols[c]]
         if len(stack) < 2:
@@ -219,8 +275,36 @@ def _is_stack(rows: list[Row], boundaries: list[float], base: float) -> bool:
             # its label changes weight and colour (the arrival card's MALE
             # under "Sex as indicated in passport") and is a new entry.
             if prev_right + word + 0.25 * base > boundary and _same_style(last, first):
-                return True
-    return False
+                if id(first) in lonely:
+                    return "stack"
+                verdict = "wrap"
+    return verdict
+
+
+def _level(per_row: list) -> bool:
+    """Whether every row holding text on more than one side is level: each
+    line on one side shares its vertical band with a line on another side.
+
+    Needs two such rows -- one shared row is what any pair of neighbours has.
+    """
+    both = 0
+    for cols in per_row:
+        sides = [c for c in cols if c]
+        if len(sides) < 2:
+            continue
+        both += 1
+        for k, side in enumerate(sides):
+            others = [l for j, o in enumerate(sides) if j != k for l in o]
+            for line in side:
+                if not any(_share_band(line, o) for o in others):
+                    return False
+    return both >= 2
+
+
+def _share_band(a: Line, b: Line) -> bool:
+    overlap = min(a.bbox[3], b.bbox[3]) - max(a.bbox[1], b.bbox[1])
+    shorter = min(a.bbox[3] - a.bbox[1], b.bbox[3] - b.bbox[1])
+    return shorter > 0 and overlap > 0.5 * shorter
 
 
 def _same_text(a: Line, b: Line) -> bool:
@@ -247,15 +331,49 @@ def _first_word_width(line: Line) -> float:
     return per_char * (n + 1)
 
 
+def _table_beside(band_rows: list[Row], boundaries: list[float], solid: dict[int, Opaque]):
+    """The one drawn table a two-column band holds whole in one column, with
+    nothing drawn in the other -- or None.
+
+    A drawn table's lines may join a band only in that shape: two tables side
+    by side, or a table plus loose lines in one column, are left to the flow,
+    where `analyse` reads them exactly as it always has.
+    """
+    if len(boundaries) != 3:
+        return None
+    cols: list[list[Line]] = [[], []]
+    for r in band_rows:
+        for l in r.lines:
+            cols[_column_of((l.bbox[0] + l.bbox[2]) / 2, boundaries)].append(l)
+    # The table on the left, the text on the right -- the one shape emitted
+    # (`_beside_table` writes the text cell after the drawn columns). A table
+    # on the right of a two-column journal page's last lines is not it, and
+    # taking that band apart moved a paragraph break the old flow got right.
+    ids = {id(l) for l in cols[0]}
+    drawn = {id(l) for l in cols[0] if id(l) in solid}
+    if not drawn:
+        return None
+    table = solid[next(iter(drawn))]
+    other = {id(l) for l in cols[1]}
+    if ids == table.ids and cols[1] and not any(i in solid for i in other):
+        return table, 0
+    return None
+
+
 def column_bands(
-    lines: list[Line], base: float, opaque: set[int], cuts: list[float] = ()
+    lines: list[Line],
+    base: float,
+    opaque: set[int] | list[Opaque],
+    cuts: list[float] = (),
 ) -> list[Band]:
     """Split a selection into bands of rows: laid out in columns, or flowing.
 
-    `opaque` holds ids of lines already claimed by a drawn table; a row holding
-    one is never part of a column band. `cuts` are the y of drawn rules that
-    cross the region: a section rule closes a band the way a full-width line
-    does, or the I-20's SCHOOL INFORMATION section runs into the one above.
+    `opaque` holds the lines already claimed by drawn tables, each table with
+    its extent (`Opaque`); a table is one solid piece for the corridor test,
+    and joins a band only as the whole of one column with prose in the other
+    (`_table_beside`). `cuts` are the y of drawn rules that cross the region:
+    a section rule closes a band the way a full-width line does, or the I-20's
+    SCHOOL INFORMATION section runs into the one above.
     """
     rows = visual_rows(lines)
     if not rows:
@@ -264,6 +382,12 @@ def column_bands(
     right = max(l.bbox[2] for l in lines)
     min_corridor = MIN_CORRIDOR_EMS * base
     cuts = sorted(cuts)
+    if isinstance(opaque, set):
+        # Ids alone: keep every such line out of any band, as before.
+        solid = {i: Opaque({i}, left, right) for i in opaque}
+    else:
+        solid = {i: o for o in opaque for i in o.ids}
+    opaque = set(solid)
 
     def cut_between(a: float, b: float) -> bool:
         # A hair of tolerance: a row's box overlaps the rule under it by its
@@ -278,18 +402,36 @@ def column_bands(
     i = 0
     while i < len(rows):
         row = rows[i]
-        crossing = any(id(l) in opaque for l in row.lines)
-        corridors = [] if crossing else internal(_free(row, left, right))
+        corridors = internal(_free(row, left, right, solid))
         if not corridors:
             flow.append(row)
             i += 1
             continue
+        # A band opening on a drawn table's row may hold that table; one
+        # opening on loose text never takes a drawn row -- so every band that
+        # holds no table is collected exactly as before tables could join one.
+        opens_drawn = any(id(l) in opaque for l in row.lines)
+        own = solid[next(id(l) for l in row.lines if id(l) in opaque)] if opens_drawn else None
+
+        def own_row(r: Row) -> bool:
+            # A row that is nothing but the band's own table -- its rows above
+            # the first line of text beside it, or below the last -- belongs
+            # to the band whatever the corridor test says: with the table one
+            # solid piece such a row has no corridor at all, and a drag from
+            # mid-table (or prose shorter than the table) would lose the rows
+            # the text does not reach.
+            return own is not None and all(id(l) in own.ids for l in r.lines)
+
         # A candidate band: extend while some corridor stays open.
         j = i + 1
         band_rows = [row]
         while j < len(rows):
             nxt = rows[j]
-            if any(id(l) in opaque for l in nxt.lines):
+            if own_row(nxt):
+                band_rows.append(nxt)
+                j += 1
+                continue
+            if not opens_drawn and any(id(l) in opaque for l in nxt.lines):
                 break
             # A region is contiguous: a gap of more than a line and a half is
             # the end of it, however neatly the next row would have fitted a
@@ -302,32 +444,47 @@ def column_bands(
             # A row that begins left of everything in the region so far is
             # outdented from it -- the bullet under the syllabus's weights
             # block -- and belongs to what follows.
-            region_left = min(l.bbox[0] for r in band_rows for l in r.lines)
-            if min(l.bbox[0] for l in nxt.lines) < region_left - base:
+            region_left = min(x0 for r in band_rows for x0, _ in _spans(r, solid))
+            if _spans(nxt, solid)[0][0] < region_left - base:
                 break
-            kept = internal(_intersect(corridors, _free(nxt, left, right)))
+            kept = internal(_intersect(corridors, _free(nxt, left, right, solid)))
             if not kept:
                 break
             corridors = kept
             band_rows.append(nxt)
             j += 1
+        def bounds(rows_: list[Row], corridors_) -> list[float]:
+            # The region's own extent, not the selection's: the units list
+            # sits 22pt in from the body and stops short of the margin, and a
+            # table opens where its columns open.
+            band_left = min(l.bbox[0] for r in rows_ for l in r.lines)
+            band_right = max(l.bbox[2] for r in rows_ for l in r.lines)
+            return [band_left] + [(a + b) / 2 for a, b in corridors_] + [band_right]
+
         # A stack may open with a line that has nothing beside it yet
         # ("INSTRUCTOR: Jane Harper" above "EMAIL: ... | TAs:"). Rows directly
         # above that sit inside one column and touch the band belong to it.
-        while flow and not any(id(l) in opaque for l in flow[-1].lines):
+        taken = 0
+        while flow:
             above = flow[-1]
+            if own_row(above):
+                band_rows.insert(0, flow.pop())
+                taken += 1
+                continue
+            if any(id(l) in opaque for l in above.lines):
+                break
             gap = band_rows[0].top - above.bottom
             height = above.bottom - above.top
             if gap > 1.5 * max(height, 1.0) or cut_between(above.bottom, band_rows[0].top):
                 break
-            region_left = min(l.bbox[0] for r in band_rows for l in r.lines)
-            if min(l.bbox[0] for l in above.lines) < region_left - base:
+            region_left = min(x0 for r in band_rows for x0, _ in _spans(r, solid))
+            if _spans(above, solid)[0][0] < region_left - base:
                 break
             # Narrowing a corridor is not crossing it -- the same standard the
             # band grows downward by. Demanding the corridors unchanged left the
             # CXO brief's "QUICK" (4pt wider than the "WIN" under it) and the
             # heading above both outside the callout's badge-and-text band.
-            kept = internal(_intersect(corridors, _free(above, left, right)))
+            kept = internal(_intersect(corridors, _free(above, left, right, solid)))
             if len(kept) != len(corridors) or any(
                 (k1 - k0) < (c1 - c0) - base
                 for (k0, k1), (c0, c1) in zip(kept, corridors)
@@ -338,21 +495,61 @@ def column_bands(
                 break
             corridors = kept
             band_rows.insert(0, flow.pop())
-        # The region's own extent, not the selection's: the units list sits
-        # 22pt in from the body and stops short of the margin, and a table
-        # opens where its columns open.
-        band_left = min(l.bbox[0] for r in band_rows for l in r.lines)
-        band_right = max(l.bbox[2] for r in band_rows for l in r.lines)
-        boundaries = [band_left] + [(a + b) / 2 for a, b in corridors] + [band_right]
+            taken += 1
+        boundaries = bounds(band_rows, corridors)
         both = sum(
             1 for r in band_rows
             if len({_column_of((l.bbox[0] + l.bbox[2]) / 2, boundaries) for l in r.lines}) > 1
         )
-        if len(band_rows) >= 2 and both >= 1 and _is_stack(band_rows, boundaries, base):
+        beside = _table_beside(band_rows, boundaries, solid) if opens_drawn else None
+        verdict = _is_stack(band_rows, boundaries, base) if len(band_rows) >= 2 and both >= 1 else ""
+        stack = bool(verdict)
+        if verdict == "wrap" and beside is None:
+            per_row = _per_row(band_rows, boundaries)
+            if _level(per_row):
+                # Level rows refute the wrap: lay the band out in rows. A
+                # one-sided row is not a pair -- "content." above the cards,
+                # the "Practical assessment" heading and its intro between
+                # two sets of cards -- and flows between the tables exactly
+                # as the tab-stop path treats a lone line between stop rows.
+                run: list[Row] = []
+                for r, cols in zip(band_rows, per_row):
+                    if sum(1 for c in cols if c) > 1:
+                        run.append(r)
+                        continue
+                    if len(run) >= 2:
+                        if flow:
+                            bands.append(Band("flow", flow))
+                        bands.append(Band("rows", run, boundaries))
+                        flow = []
+                    else:
+                        flow.extend(run)
+                    run = []
+                    flow.append(r)
+                if len(run) >= 2:
+                    if flow:
+                        bands.append(Band("flow", flow))
+                    bands.append(Band("rows", run, boundaries))
+                    flow = []
+                else:
+                    flow.extend(run)
+                i = j
+                continue
+        if opens_drawn and (beside is None or not stack):
+            # A drawn table in any other shape stays in the flow, exactly as
+            # every drawn table did before tables could join a band at all:
+            # put the rows taken from above back, consume only the table's own
+            # row, and let every row under it open a band of its own exactly
+            # as it could before.
+            flow.extend(band_rows[:taken])
+            flow.append(row)
+            i += 1
+            continue
+        if stack:
             if flow:
                 bands.append(Band("flow", flow))
                 flow = []
-            bands.append(Band("columns", band_rows, boundaries))
+            bands.append(Band("columns", band_rows, boundaries, beside))
         else:
             flow.extend(band_rows)
         i = j
@@ -437,6 +634,46 @@ def _fit_padding(cells, boundaries: list[float], base: float = 10.0) -> list[flo
     return b
 
 
+def _beside_table(band, cells, rules, marks, bands, page_depths, left) -> Table | None:
+    """The drawn table of a band, with the other column's text set beside it.
+
+    The table is read by `analyse` exactly as it would be on its own -- header
+    row, merged rows, drawn column shares -- and must come back as one table
+    and nothing else. The text beside it must fit the width left of the body
+    once the table has its share, else the band keeps the flow.
+    """
+    _, side = band.beside
+    table_lines, prose = cells[side], cells[1 - side]
+    if side != 0 or not prose:
+        # Text to the left of a table: not seen yet, and the extra cell is
+        # emitted after the drawn columns, so only the right side is claimed.
+        return None
+    sub = analyse(table_lines, rules, marks, bands, page_depths=page_depths)
+    blocks = [x for x in sub.blocks if not isinstance(x, Divider)]
+    if len(blocks) != 1 or not isinstance(blocks[0], Table):
+        return None
+    t = blocks[0]
+    right = max(l.bbox[2] for l in prose)
+    x0 = min(l.bbox[0] for l in prose)
+    if not (t.bbox[2] < x0 and right > t.bbox[2]):
+        return None
+    # The whole region is squeezed into the body if wider than it; the text
+    # column gets what is left after the table's drawn width, less the white
+    # the page leaves between them and the padding Docs adds.
+    whole = right - t.bbox[0]
+    room = max(DEST_BODY_PT - max(t.bbox[0] - left, 0.0), 1.0)
+    scale = min(1.0, room / max(whole, 1.0))
+    given = (right - x0) * scale - DOCS_CELL_PAD
+    if max(_widest_word(l) for l in prose) > given:
+        return None
+    t.beside = reading_order(prose, body_size(prose))
+    t.beside_x0 = x0
+    t.beside_right = right
+    t.bbox = (t.bbox[0], min(t.bbox[1], min(l.bbox[1] for l in prose)), t.bbox[2],
+              max(t.bbox[3], max(l.bbox[3] for l in prose)))
+    return t
+
+
 def analyse_columns(
     lines: list[Line],
     rules=None,
@@ -454,13 +691,18 @@ def analyse_columns(
     # A drawn grid is the structure and is read by `analyse`; its lines only
     # need keeping out of a column band here.
     confirmed = find_ruled_tables(lines, rules, base, bands)
-    opaque = {id(l) for c in confirmed for r in c.rows for l in r}
+    opaque = [
+        Opaque({id(l) for r in c.rows for l in r}, c.bbox[0], c.bbox[2]) for c in confirmed
+    ]
     # ...and a grid the candidate finder reads off visible rules, which
     # `analyse` will confirm the same way. Both are drawn tables.
-    remaining = [l for l in lines if id(l) not in opaque]
+    claimed = {i for o in opaque for i in o.ids}
+    remaining = [l for l in lines if id(l) not in claimed]
     for c in find_candidates(remaining, rules, base):
         if c.ruled:
-            opaque |= {id(l) for r in c.rows for l in r}
+            opaque.append(
+                Opaque({id(l) for r in c.rows for l in r}, c.bbox[0], c.bbox[2])
+            )
     # A rule drawn across most of the region separates what is above it from
     # what is below, whatever the columns on either side.
     left = min(l.bbox[0] for l in lines)
@@ -484,6 +726,51 @@ def analyse_columns(
         cells: list[list[Line]] = [[] for _ in range(ncols)]
         for l in band.lines:
             cells[_column_of((l.bbox[0] + l.bbox[2]) / 2, b)].append(l)
+        if band.kind == "rows":
+            b = _fit_padding(cells, b, base)
+            if _fits_destination(cells, b, right - left, left):
+                grid = _per_row(band.rows, b)
+                width = b[-1] - b[0]
+                top = min(l.bbox[1] for l in band.lines)
+                bottom = max(l.bbox[3] for l in band.lines)
+                result.blocks.append(
+                    Table(
+                        cells=[[reading_order(c, base) if c else c for c in row] for row in grid],
+                        header_rows=0,
+                        confidence=1.0,
+                        method="rows",
+                        bbox=(b[0], top, b[-1], bottom),
+                        widths=[(b[k + 1] - b[k]) / width * 100.0 for k in range(ncols)],
+                        marks=list(marks or []),
+                    )
+                )
+                result.warnings.append(
+                    f"region at y={top:.0f} laid out as {len(grid)} rows of {ncols} columns"
+                )
+                continue
+            sub = analyse(band.lines, rules, marks, bands, page_depths=page_depths)
+            result.blocks.extend(x for x in sub.blocks if not isinstance(x, Divider))
+            result.warnings.extend(sub.warnings)
+            result.ambiguous.extend(sub.ambiguous)
+            result.warnings.append(
+                f"region at y={band.rows[0].top:.0f} has {ncols} columns but its "
+                "widest piece would not fit the destination's column; kept as rows"
+            )
+            continue
+        if band.beside is not None:
+            table = _beside_table(band, cells, rules, marks, bands, page_depths, left)
+            if table is not None:
+                result.blocks.append(table)
+                result.warnings.append(
+                    f"region at y={band.rows[0].top:.0f}: a drawn table with a "
+                    "column of text beside it"
+                )
+                continue
+            sub = analyse(band.lines, rules, marks, bands, page_depths=page_depths)
+            result.blocks.extend(x for x in sub.blocks if not isinstance(x, Divider))
+            result.warnings.extend(sub.warnings)
+            result.ambiguous.extend(sub.ambiguous)
+            continue
         b = _fit_padding(cells, b, base)
         if not _fits_destination(cells, b, right - left, left):
             sub = analyse(band.lines, rules, marks, bands, page_depths=page_depths)

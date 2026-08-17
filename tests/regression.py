@@ -3107,9 +3107,17 @@ def case_column_layout():
     checks.append(("a drag down page 5 keeps the last grade column and the end of the sentence",
                    "F [0, 60)" in drag.rendered.text and ". For example" in drag.rendered.text
                    and drag.recovered >= drag.reported))
-    grade = [t for t in layout_tables(drag.rendered.html) if "A+" in t]
+    # Since 2026-08-17 the level grade scale goes out as three rows of five
+    # (`Band("rows")`, drawn by `_aligned_rows_html` at the band's width --
+    # cells hold inline pieces, not paragraphs), so the columns are counted on
+    # its first row.
+    grade = [
+        t for t in re.findall(r"<table.*?</table>", drag.rendered.html, re.S)
+        if 'border="0"' in t and "A+" in t
+    ]
+    first_row = re.search(r"<tr>(.*?)</tr>", grade[0], re.S).group(1) if grade else ""
     checks.append(("and the grade scale is five columns",
-                   bool(grade) and len(cells(grade[0])) == 5))
+                   bool(grade) and len(cells(first_row)) == 5))
     return checks
 
 
@@ -3257,6 +3265,161 @@ def case_web_links():
     ]
 
 
+def case_table_beside_text():
+    """A drawn table on the left with a column of prose to its right stays
+    beside it (⌥⇧D).
+
+    Reported 2026-08-17 on the CXO brief's TAT section: the Delay/Trips table
+    pasted first and the three paragraphs beside it pasted *under* it, pushed
+    right by a 208pt indent -- the whole right column placed wrong. The
+    side-by-side code refused any row holding a drawn table's line, so a
+    table beside prose could never be a band. Now the table is one solid piece
+    for the corridor test (`columns.Opaque`) and the band becomes the drawn
+    table plus one borderless cell spanning every row (`Table.beside`,
+    `rowspan`), which is how a person puts text next to a table in Docs.
+
+    Built rather than shipped: a 3x4 ruled table at the left, four lines of
+    prose at the right, on one page.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_beside_case.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=300)
+    cols = [50, 110, 170, 230]
+    rows = [60, 78, 96, 114, 132]
+    for x in cols:
+        page.draw_line((x, rows[0]), (x, rows[-1]), width=0.6)
+    for y in rows:
+        page.draw_line((cols[0], y), (cols[-1], y), width=0.6)
+    grid = [["Delay", "Trips", "Share"], ["<4h", "57", "1.3%"],
+            ["4-8h", "206", "4.6%"], ["8-12h", "708", "15.9%"]]
+    for r, row in enumerate(grid):
+        for c, text in enumerate(row):
+            page.insert_text((cols[c] + 4, rows[r] + 12), text, fontsize=9)
+    prose = [
+        "The cliff is at twelve hours. The four to eight hour slab holds",
+        "only two hundred trips but the next holds nearly two thousand,",
+        "which is one overnight halt. Enforcing a single dispatch rule",
+        "should move about fourteen hundred trips back to on-time.",
+    ]
+    for i, line in enumerate(prose):
+        page.insert_text((260, 72 + 13 * i), line, fontsize=9)
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0), profile="docs")
+    html = r.rendered.html
+    tables = re.findall(r"<table[^>]*>.*?</table>", html, re.S)
+    first = tables[0] if tables else ""
+    cells = re.findall(r"<td([^>]*)>(.*?)</td>", first, re.S)
+    span = [c for c in cells if 'rowspan="4"' in c[0]]
+    beside_text = re.sub(r"<[^>]+>", "", span[0][1]) if span else ""
+    from switch import gdocs
+
+    data, _, _ = gdocs.slice_from_html(html)
+    res = data["resolved"]
+    cell_styles = next(
+        s for s in res["dsl_styleslices"] if s["stsl_type"] == "cell"
+    )["stsl_styles"]
+    spanning = [c for c in cell_styles if c and c.get("cell_rs") == 4]
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("one table", len(tables) == 1),
+        ("the prose is one cell spanning every row of the table", len(span) == 1),
+        ("...on the first row, after the drawn columns",
+         bool(cells) and cells[3:4] == span),
+        ("...holding the whole of the text beside the table",
+         "cliff is at twelve hours" in beside_text
+         and "back to on-time" in beside_text),
+        ("nothing of the prose comes after the table",
+         "on-time" not in html.split("</table>")[-1]),
+        ("Docs' form spans the cell over the four rows and states no border",
+         len(spanning) == 1 and spanning[0].get("cell_bl_i") is False
+         and spanning[0]["cell_bl"]["brdr_w"] == 0),
+        ("the Docs form is offered", bool(r.rendered.docs)),
+    ]
+
+
+def case_level_rows():
+    """Two side-by-side cards whose rows are level are laid out in rows, not
+    as two stacks (⌥⇧D).
+
+    Reported 2026-08-17 on the chemistry syllabus's exam cards: laid out as
+    two stacks, each cell piled its own lines from its top, so the sides
+    drifted apart in Word and Docs alike and a "30%" set apart on the marks
+    line floated up beside the header. The stack verdict came from a wrap
+    that was not one -- the card's own longest line reaching its own edge,
+    with the next line under it -- and every row of the region was level
+    across the gap, which a real wrap can never be. Level rows go out as one
+    table with a row per line at the measured widths (`_is_stack` "wrap" plus
+    `_level`, `Band("rows")`), the way the tab-stop path already keeps rows
+    level, without giving up the columns' widths.
+
+    The counter-case is built beside it: a two-line question answered once,
+    twice over (the arrival card's health declaration) -- the continuation
+    line has nothing beside it, so that is a real wrap and stays two stacks.
+    """
+    import tempfile
+
+    path = Path(tempfile.gettempdir()) / "switch_level_rows_case.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=500)
+    # Two cards, five level rows each. The left card's longest line ends 8pt
+    # short of the gap, so "Externally assessed" under it reads as a wrap.
+    left, right, y0, pitch = 60, 330, 60, 18
+    card_l = ["Paper 1: Multiple Choice", "45 minutes", "40 marks",
+              "40 four-option multiple-choice questions", "Externally assessed"]
+    card_r = ["Paper 3: Theory", "1 hour 15 minutes", "80 marks 50%",
+              "Short-answer and structured questions", "Externally assessed"]
+    for i, (a, b) in enumerate(zip(card_l, card_r)):
+        page.insert_text((left, y0 + i * pitch), a, fontsize=10)
+        page.insert_text((right, y0 + i * pitch), b, fontsize=10)
+    # "30%" set apart on the marks line, right-aligned inside the left card.
+    page.insert_text((290, y0 + 2 * pitch), "30%", fontsize=10)
+    # The counter-case: two two-line questions, each answered on its first line.
+    qy = 260
+    q1a = "Do you currently have fever, cough, shortness of breath, headache,"
+    # The answer sits 12pt past the first line's end: "vomiting," would not
+    # have fitted, so the second line is a continuation -- with nothing beside it.
+    answer_x = left + fitz.get_text_length(q1a, fontsize=10) + 12
+    for k, (q1, q2) in enumerate([
+        (q1a, "vomiting, dizziness or rash?"),
+        ("Have you visited any of the listed countries in Africa in the last",
+         "6 days prior to your arrival in Singapore?"),
+    ]):
+        page.insert_text((left, qy + k * 2 * pitch), q1, fontsize=10)
+        page.insert_text((left, qy + k * 2 * pitch + pitch), q2, fontsize=10)
+        page.insert_text((answer_x, qy + k * 2 * pitch), "NO", fontsize=10)
+    doc.save(str(path))
+
+    r = process(capture_page(path, 0), profile="docs")
+    html = r.rendered.html
+    tables = re.findall(r"<table[^>]*>(.*?)</table>", html, re.S)
+    rows_of = [re.findall(r"<tr>(.*?)</tr>", t, re.S) for t in tables]
+    cards = next((rows for rows in rows_of if len(rows) == 5), None)
+    def cell_texts(row):
+        return [re.sub(r"<[^>]+>", " ", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+    marks_row = next((cell_texts(rw) for rw in (cards or []) if "40 marks" in rw), [])
+    warned_rows = [w for w in r.warnings if "rows of" in w]
+    warned_cols = [w for w in r.warnings if "columns of independent text" in w]
+    q_table = next((rows for rows in rows_of if any("Do you currently" in rw for rw in rows)), None)
+    q_cells = cell_texts(q_table[0]) if q_table else []
+    return [
+        ("integrity holds", r.integrity_ok),
+        ("the cards are one table with a row per line",
+         cards is not None and len(warned_rows) == 1),
+        ("...five rows, level: each row holds both cards' lines",
+         cards is not None and all(len([t for t in cell_texts(rw) if t]) >= 2 for rw in cards)),
+        ("the 30% stays on the marks row, between the two cards",
+         marks_row[:1] == ["40 marks"] and "30%" in marks_row and "80 marks 50%" in marks_row),
+        ("the two-line questions stay two stacks (a real wrap): one row, "
+         "questions in one cell and both answers in the other",
+         len(warned_cols) == 1 and q_table is not None and len(q_table) == 1
+         and len(q_cells) == 2 and q_cells[1].split() == ["NO", "NO"]),
+        ("the Docs form is offered", bool(r.rendered.docs)),
+    ]
+
+
 def case_repeated_values():
     """Two identical values under two labels are two entries, not one wrapped line.
 
@@ -3389,6 +3552,8 @@ CASES = [
     ("web links", case_web_links),
     ("repeated values", case_repeated_values),
     ("drawn cards", case_drawn_cards),
+    ("table beside text", case_table_beside_text),
+    ("level rows", case_level_rows),
     ("corpus invariant", case_corpus),
 ]
 

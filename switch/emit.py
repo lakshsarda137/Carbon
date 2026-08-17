@@ -550,8 +550,14 @@ def _cell_html(
     column_centred: bool = False,
     layout: str = "",
     frame: tuple[int, str] | None = None,
+    aside: tuple[float, int] | None = None,
 ) -> tuple[str, str, str, str]:
     """One cell. Returns (html, plain text, characters dropped, markers added).
+
+    `aside` is (padding-left in pt, rowspan) for the one borderless cell that
+    holds the text a page sets beside a drawn table (`Table.beside`): the
+    padding is the white the page leaves between the table's edge and the text,
+    and the cell spans every row so the text stands beside the whole table.
 
     `frame` is (colour, sides) when the table sits in a drawn box: the box's
     border is drawn on this cell's outer edges only ("tblr" letters), never
@@ -583,6 +589,16 @@ def _cell_html(
             style["padding-left"] = "0"
         if layout in ("last", "only"):
             style["padding-right"] = "0"
+    if aside is not None:
+        # Left `none`, the other three `hidden`: under border-collapse hidden
+        # wins every conflict, which is wanted against the table's own outer
+        # border above, right of and below this cell, and would erase the drawn
+        # table's right edge, which this cell's left shares. Docs' own form
+        # states each side as none (`gdocs.table`).
+        style["border-left"] = "none"
+        style["border-top"] = style["border-right"] = style["border-bottom"] = "hidden"
+        style["padding-left"] = f"{aside[0]:.1f}pt"
+        style["padding-top"] = "0"
     if frame:
         colour, sides = frame
         for letter, side in (("t", "top"), ("b", "bottom"), ("l", "left"), ("r", "right")):
@@ -603,6 +619,8 @@ def _cell_html(
     if nowrap:
         style["white-space"] = "nowrap"
     span = f' colspan="{colspan}"' if colspan > 1 else ""
+    if aside is not None and aside[1] > 1:
+        span += f' rowspan="{aside[1]}"'
     # Both spellings. Some importers read only the legacy attribute and some
     # only the style -- same doctrine as `border="0"` beside `border:hidden`.
     if width is not None:
@@ -762,6 +780,25 @@ def _table_html(
         # I-20's "ACADEMIC AND LANGUAGE", the CXO brief's callouts). Open.
     nowrap = _unwrapped_columns(t, column_right)
     centred = _centred_columns(t)
+    # Text set beside the table takes one extra column; the drawn columns keep
+    # their drawn shares of the drawn width, re-expressed as shares of the whole.
+    widths = list(t.widths)
+    beside_share = None
+    if t.beside and t.beside_right > t.bbox[2] > t.bbox[0]:
+        drawn = t.bbox[2] - t.bbox[0]
+        whole = t.beside_right - t.bbox[0]
+        if not widths or len(widths) != t.n_cols:
+            widths = [100.0 / max(t.n_cols, 1)] * t.n_cols
+        widths = [w * drawn / whole for w in widths]
+        beside_share = (t.beside_right - t.bbox[2]) / whole * 100.0
+
+    def beside_cell():
+        return _cell_html(
+            t.beside, False, scale, shading, None, t.marks, t.beside_right,
+            1, beside_share,
+            aside=((t.beside_x0 - t.bbox[2]) * scale, len(t.cells)),
+        )
+
     rows, lines = [], []
     dropped = added = ""
     for i, row in enumerate(t.cells):
@@ -775,10 +812,17 @@ def _table_html(
             html, text, drop, add = _cell_html(
                 occupied[0], ruled, scale, shading, box, t.marks, None, len(row)
             )
-            rows.append("<tr>" + html + "</tr>")
-            lines.append(text.strip())
+            cells, texts = [html], [text.strip()]
             dropped += drop
             added += add
+            if i == 0 and beside_share is not None:
+                html, text, drop, add = beside_cell()
+                cells.append(html)
+                texts.append(text.strip())
+                dropped += drop
+                added += add
+            rows.append("<tr>" + "".join(cells) + "</tr>")
+            lines.append("\t".join(texts))
             continue
         cells = []
         texts = []
@@ -796,12 +840,18 @@ def _table_html(
                 cell, ruled, scale, shading, box, t.marks,
                 column_right[col] if col < len(column_right) else None,
                 1,
-                t.widths[col] if col < len(t.widths) else None,
+                widths[col] if col < len(widths) else None,
                 col < len(nowrap) and nowrap[col],
                 col < len(centred) and centred[col],
                 layout,
                 frame,
             )
+            cells.append(html)
+            texts.append(text.strip())
+            dropped += drop
+            added += add
+        if i == 0 and beside_share is not None:
+            html, text, drop, add = beside_cell()
             cells.append(html)
             texts.append(text.strip())
             dropped += drop
@@ -830,7 +880,8 @@ def _table_html(
         room = max(DEST_BODY_PT - indent, 0.0)
         style["width"] = f"{min(t.bbox[2] - t.bbox[0], room) * scale:.1f}pt"
     elif span and span > 0 and t.bbox[2] > t.bbox[0]:
-        style["width"] = f"{min(100.0, (t.bbox[2] - t.bbox[0]) / span * 100):.0f}%"
+        right = t.beside_right if beside_share is not None else t.bbox[2]
+        style["width"] = f"{min(100.0, (right - t.bbox[0]) / span * 100):.0f}%"
     if indent:
         style["margin-left"] = f"{indent * scale:.1f}pt"
     return (
@@ -1065,8 +1116,16 @@ def _edge_padding(first: bool, last: bool, top: float = 0.0) -> dict[str, str]:
     return padding
 
 
-def _stop_grid(rows: list[list[Line]], left: float, right: float) -> list[float]:
+def _stop_grid(
+    rows: list[list[Line]], left: float, right: float, band: bool = False
+) -> list[float]:
     """The shared column boundaries of a run of stop rows.
+
+    `band`: the rows are a level side-by-side region measured over its own
+    extent (`Table.method == "rows"`), where a last piece reaching the region's
+    edge while opening at a stop other rows open at merely fills its column
+    (see below). Applied to every stop row it changes 103 corpus pages on
+    ⌥⇧C, unread, so it is confined to the band form for now.
 
     A piece's left edge is its stop -- *unless* the piece is set against the
     right margin, in which case its stop is the margin and its left edge is
@@ -1092,15 +1151,28 @@ def _stop_grid(rows: list[list[Line]], left: float, right: float) -> list[float]
         if not any(abs(x - s) <= STOP_COL_TOL for s in stops):
             stops.append(x)
 
+    reaching: list[float] = []
     for pieces in rows:
         for i, piece in enumerate(pieces):
             x = piece.bbox[0]
             if i == 0 and x - left <= max(STOP_COL_TOL, span * 0.02):
                 continue  # flush with the margin: no leading indent column
             if i == len(pieces) - 1 and piece.bbox[2] >= right - flush:
-                right_set.append(x)
+                reaching.append(x)
                 continue
             note(x)
+    # A last piece reaching the margin is right-set -- unless it opens at a
+    # stop other pieces open at, in which case it merely fills its column (the
+    # same distinction `_aligned_rows_html` draws for alignment). Read as
+    # right-set, the chemistry syllabus's "Questions will be based on the
+    # experimental skills", filling the right card's column to the edge, took
+    # the "20%" beside "40 marks" into its family, opened the shared column at
+    # its own start, and left the "20%" a column of zero width -- wrapped onto
+    # a line of its own in Docs.
+    for x in reaching:
+        if band and any(abs(x - s) <= STOP_COL_TOL for s in stops):
+            continue
+        right_set.append(x)
     # A family, or nothing. Two rows ending on the same margin while starting
     # in different places is a stop the author set; one row ending there may
     # only be a piece long enough to reach it, and there is nothing to be
@@ -1262,8 +1334,15 @@ def _aligned_rows_html(
     span: float | None = None,
     grid: list[float] | None = None,
     right_set: set[float] | None = None,
+    width_pt: float | None = None,
+    indent_pt: float = 0.0,
 ) -> str:
     """Lines arranged to tab stops, reproduced at the document's own stops.
+
+    `width_pt`: the table's width in points instead of the whole line -- a
+    level side-by-side region (`Table.method == "rows"`) is measured over its
+    own extent and drawn at its own width, indented `indent_pt`, so a region
+    narrower than the page does not spread across it.
 
     A tab stop has no inline equivalent that survives a paste -- a literal tab
     advances to wherever the destination's default stops happen to sit, which
@@ -1291,7 +1370,7 @@ def _aligned_rows_html(
     # the selection, and a stop the document uses six times must not become six
     # different columns.
     if grid is None:
-        grid = _stop_grid(rows, left, right)
+        grid = _stop_grid(rows, left, right, band=width_pt is not None)
     grid = _clear_of_text(grid, rows)
     flush = max(6.0, span * 0.02)
     if right_set is None:
@@ -1306,7 +1385,7 @@ def _aligned_rows_html(
         return min(range(len(grid) - 1), key=lambda i: abs(grid[i] - x))
 
     table_style = {
-        "width": "100%",
+        "width": f"{width_pt:.1f}pt" if width_pt else "100%",
         # `auto`, not `fixed`. The columns are percentages of whatever width the
         # destination gives the table, but the *type* does not shrink with them:
         # a page set 612pt wide, pasted into a body two thirds of that, has
@@ -1327,6 +1406,8 @@ def _aligned_rows_html(
         "border": "hidden",
         "margin": "0 0 0.15em 0",
     }
+    if indent_pt > 1.0:
+        table_style["margin-left"] = f"{indent_pt:.1f}pt"
     spacing = _row_spacing(rows)
     html_rows = []
     for row_index, every_piece in enumerate(rows):
@@ -1973,6 +2054,33 @@ def _flow(
             index += 1
             continue
 
+        if isinstance(b, Table) and b.method == "rows":
+            # A level side-by-side region (`columns.py`): every visual row is
+            # one row of one table, its cells at the pieces' own stops, the
+            # grid measured over the region alone and the table drawn at the
+            # region's width in points -- the tab-stop form, sized like a
+            # layout table. Inside a cell the pieces would be joined by a tab
+            # a destination shows as one space ("40 marks 30%").
+            rows_ = [
+                Paragraph(lines=sorted((l for cell in row for l in cell), key=lambda l: l.bbox[0]))
+                for row in b.cells
+                if any(row)
+            ]
+            room = max(DEST_BODY_PT - max(b.bbox[0] - left_origin, 0.0) * scale, 1.0)
+            html_parts.append(
+                spaced(
+                    _aligned_rows_html(
+                        rows_, scale, shading, b.bbox[0], b.bbox[2] - b.bbox[0],
+                        width_pt=min((b.bbox[2] - b.bbox[0]) * scale, room),
+                        indent_pt=max(b.bbox[0] - left_origin, 0.0) * scale,
+                    ),
+                    start,
+                )
+            )
+            text_parts.extend(p.text.strip() for p in rows_)
+            index += 1
+            continue
+
         if isinstance(b, Table):
             html, text, dropped, added = _table_html(
                 b, scale, shading, span,
@@ -2149,7 +2257,7 @@ def _document(
         for l in (
             b.lines
             if isinstance(b, (Paragraph, BoxGrid))
-            else [ln for row in b.cells for c in row for ln in c]
+            else b.all_lines
             if isinstance(b, Table)
             else []
         )
@@ -2740,7 +2848,7 @@ def render_message(blocks: list[Block], warnings: list[str] | None = None) -> Re
         for l in (
             b.lines
             if isinstance(b, (Paragraph, BoxGrid))
-            else [ln for row in b.cells for c in row for ln in c]
+            else b.all_lines
             if isinstance(b, Table)
             else []
         )

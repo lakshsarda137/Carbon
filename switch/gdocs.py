@@ -525,6 +525,15 @@ class _Builder:
     def stop_rows(self, node: Node, ts: dict) -> None:
         css = node.style()
         t_tab = _text_style(ts, css)
+        # A stop-row table drawn at its own width in points and indented
+        # (`_aligned_rows_html(width_pt=...)`, a level side-by-side region):
+        # its stops are shares of that width, from that indent. Otherwise the
+        # whole body, from the margin.
+        total_pt = BODY_PT
+        indent = 0.0
+        if css.get("width", "").endswith("pt"):
+            total_pt = min(_pt(css["width"]), BODY_PT)
+            indent = _pt(css.get("margin-left", "0pt"))
         for tr in node.find_all("tr"):
             tds = [c for c in tr.children if isinstance(c, Node) and c.tag == "td"]
             if not tds:
@@ -535,8 +544,8 @@ class _Builder:
             first_al = "left"
             for i, (td, w) in enumerate(zip(tds, widths)):
                 al = td.style().get("text-align", "left")
-                x0 = BODY_PT * left / 100.0
-                x1 = BODY_PT * (left + w) / 100.0
+                x0 = indent + total_pt * left / 100.0
+                x1 = indent + total_pt * (left + w) / 100.0
                 if i == 0:
                     first_al = al
                 if al == "right":
@@ -607,6 +616,7 @@ class _Builder:
         # Cells a span from a row above still covers, by column. A covered cell
         # is emitted empty with cs and rs both 0 (see the module docstring).
         covered_below: dict[int, int] = {}
+        bare_below: set[int] = set()
         for tr in rows:
             self.row[len(self.text)] = _default("row")
             self.text += "\x12"
@@ -616,7 +626,7 @@ class _Builder:
             while col < ncols:
                 if covered_below.get(col, 0) > 0:
                     covered_below[col] -= 1
-                    self._covered_cell()
+                    self._covered_cell(col in bare_below)
                     col += 1
                     continue
                 if not queue:
@@ -635,9 +645,15 @@ class _Builder:
                 # table says: a band of drawn boxes is a borderless scaffold
                 # (`_box_grid_html`) whose cells each carry the box's border.
                 own = bool(b) and "hidden" not in b and "none" not in b
-                if (hidden and not own) or "hidden" in b or "none" in b or not b:
+                bare = (hidden and not own) or "hidden" in b or "none" in b or not b
+                if bare:
                     for side in ("cell_bt", "cell_bb", "cell_bl", "cell_br"):
                         cell[side] = _border(None, 0)
+                        if not hidden:
+                            # A borderless cell in a drawn table -- the text
+                            # set beside a table (`Table.beside`) -- must say
+                            # so, or Docs draws the table's border round it.
+                            cell[side + "_i"] = False
                 else:
                     m = re.search(r"#([0-9a-fA-F]{6})", b)
                     colour = "#" + m.group(1).lower() if m else "#000000"
@@ -688,22 +704,35 @@ class _Builder:
                 else:
                     self.inline(td, t_td)
                     self.end_para(self.para_style(st, t_td))
+                stated_bare = bare and not hidden
                 for k in range(1, cs):
-                    self._covered_cell()
+                    self._covered_cell(stated_bare)
                     if rs > 1:
                         covered_below[col + k] = rs - 1
+                        if stated_bare:
+                            bare_below.add(col + k)
                 if rs > 1:
                     covered_below[col] = rs - 1
+                    if stated_bare:
+                        bare_below.add(col)
                 col += cs
         self.text += "\x11"
         self.end_para(_default("paragraph"))
 
-    def _covered_cell(self) -> None:
+    def _covered_cell(self, bare: bool = False) -> None:
+        """A cell a span from above or the left still covers.
+
+        `bare`: the spanning cell states no border of its own, so these must
+        say the same -- left to inherit the table's, Docs drew a frame down
+        the right and along the bottom of the text set beside a drawn table.
+        """
         cell = _default("cell")
         cell["cell_cs"] = 0
         cell["cell_rs"] = 0
         for side in ("cell_bt", "cell_bb", "cell_bl", "cell_br"):
             cell[side] = _border(None, 0)
+            if bare:
+                cell[side + "_i"] = False
         self.cell[len(self.text)] = cell
         self.text += "\x1c"
         self.end_para(_default("paragraph"))
