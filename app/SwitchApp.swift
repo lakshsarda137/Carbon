@@ -69,6 +69,8 @@ struct SwitchDesktopApp: App {
 
 final class SwitchAppDelegate: NSObject, NSApplicationDelegate {
     private var backend: Process?
+    private var backendOutput: Pipe?
+    private let historyDecoder = JSONLineDecoder()
     private var floatingBar: FloatingBarController?
     private var floatingObserver: NSObjectProtocol?
 
@@ -92,6 +94,7 @@ final class SwitchAppDelegate: NSObject, NSApplicationDelegate {
         if backend?.isRunning == true {
             backend?.terminate()
         }
+        backendOutput?.fileHandleForReading.readabilityHandler = nil
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -106,20 +109,37 @@ final class SwitchAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let process = Process()
+        let output = Pipe()
         process.executableURL = executable
-        process.arguments = ["--quiet"]
-        process.standardOutput = FileHandle.nullDevice
+        process.arguments = ["--quiet", "--ui-events-jsonl"]
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let self else { return }
+            let events = self.historyDecoder.append(data)
+            guard !events.isEmpty else { return }
+            DispatchQueue.main.async {
+                HistoryStore.shared.ingest(events)
+            }
+        }
         do {
             try process.run()
             backend = process
+            backendOutput = output
             BackendStatus.shared.isRunning = true
-            process.terminationHandler = { _ in
+            process.terminationHandler = { [weak self] _ in
                 DispatchQueue.main.async {
+                    self?.backendOutput?.fileHandleForReading.readabilityHandler = nil
                     BackendStatus.shared.isRunning = false
                 }
             }
         } catch {
+            output.fileHandleForReading.readabilityHandler = nil
             BackendStatus.shared.isRunning = false
             NSLog("Switch could not start its background service: \(error.localizedDescription)")
         }
@@ -481,20 +501,33 @@ private struct MiniFormat: View {
 
 private struct RecentCopiesSection: View {
     let openCopies: () -> Void
+    @ObservedObject private var history = HistoryStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                SectionTitle(title: "Recent copies", detail: "Interface preview")
+                SectionTitle(title: "Recent copies", detail: "This session, newest first")
                 Spacer()
                 Button("View all", action: openCopies)
                     .buttonStyle(TextButtonStyle())
             }
 
-            VStack(spacing: 0) {
-                CopyRow(record: CopyRecord.samples[0])
-                Divider().overlay(Color.switchLine)
-                CopyRow(record: CopyRecord.samples[1])
+            Group {
+                if history.records.isEmpty {
+                    HistoryEmptyState(
+                        title: "No copies yet",
+                        detail: "Your next Switch capture will appear here."
+                    )
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(history.records.prefix(2).enumerated()), id: \.element.id) { index, record in
+                            if index > 0 {
+                                Divider().overlay(Color.switchLine)
+                            }
+                            CopyRow(record: record)
+                        }
+                    }
+                }
             }
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -512,13 +545,10 @@ struct CopiesPage: View {
     @State private var query = ""
     @State private var selectedFilter = "All"
     @AppStorage("compactCopyPreview") private var compactCopyPreview = false
+    @ObservedObject private var history = HistoryStore.shared
 
-    private var filtered: [CopyRecord] {
-        guard !query.isEmpty else { return CopyRecord.samples }
-        return CopyRecord.samples.filter {
-            $0.excerpt.localizedCaseInsensitiveContains(query)
-                || $0.source.localizedCaseInsensitiveContains(query)
-        }
+    private var filtered: [CaptureHistoryEvent] {
+        history.filtered(query: query, profile: selectedFilter)
     }
 
     var body: some View {
@@ -526,14 +556,14 @@ struct CopiesPage: View {
             PageHeader(
                 eyebrow: "YOUR WORK",
                 title: "Copies",
-                detail: "A visual preview of the history your menu bar keeps."
+                detail: "Captures from this app session. Nothing is saved after you quit."
             )
 
             HStack(spacing: 12) {
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(Color.switchMuted)
-                    TextField("Search preview…", text: $query)
+                    TextField("Search copies…", text: $query)
                         .textFieldStyle(.plain)
                         .font(.switchBody(13))
                 }
@@ -546,16 +576,35 @@ struct CopiesPage: View {
                     Text("All formats").tag("All")
                     Text("Documents").tag("Document")
                     Text("Tables").tag("Spreadsheet")
-                    Text("Messages").tag("Message")
                 }
                 .pickerStyle(.menu)
                 .frame(width: 150)
+
+                Button("Clear history") {
+                    history.clear()
+                }
+                .buttonStyle(SecondaryButtonStyle())
+                .disabled(history.records.isEmpty)
             }
 
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    ForEach(filtered) { record in
-                        CopyRecordCard(record: record, compact: compactCopyPreview)
+            if history.records.isEmpty {
+                HistoryEmptyState(
+                    title: "No copies yet",
+                    detail: "Select content, then press Option + Shift + C or S."
+                )
+                .frame(maxHeight: .infinity)
+            } else if filtered.isEmpty {
+                HistoryEmptyState(
+                    title: "No matching copies",
+                    detail: "Try another search or format filter."
+                )
+                .frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(filtered) { record in
+                            CopyRecordCard(record: record, compact: compactCopyPreview)
+                        }
                     }
                 }
             }
@@ -570,7 +619,7 @@ struct CopiesPage: View {
 }
 
 private struct CopyRecordCard: View {
-    let record: CopyRecord
+    let record: CaptureHistoryEvent
     let compact: Bool
 
     var body: some View {
@@ -584,9 +633,9 @@ private struct CopyRecordCard: View {
                 HStack {
                     Text(record.source).font(.switchBody(12, weight: .bold))
                     Text("·").foregroundStyle(Color.switchMuted)
-                    Text(record.time).font(.switchBody(11)).foregroundStyle(Color.switchMuted)
+                    Text(record.displayTime).font(.switchBody(11)).foregroundStyle(Color.switchMuted)
                     Spacer()
-                    Text(record.format.uppercased())
+                    Text(record.formatName.uppercased())
                         .font(.switchBody(9, weight: .bold))
                         .tracking(0.7)
                         .foregroundStyle(Color.switchMuted)
@@ -595,6 +644,19 @@ private struct CopyRecordCard: View {
                     .font(.switchBody(13))
                     .lineLimit(compact ? 1 : 2)
                     .foregroundStyle(Color.switchInk.opacity(0.84))
+                HStack(spacing: 6) {
+                    Text(record.rich ? "Rich" : "Plain text")
+                        .font(.switchBody(9, weight: .bold))
+                        .foregroundStyle(record.rich ? Color.switchGreen : Color.switchCoral)
+                    Text("\(record.chars.formatted()) characters")
+                        .font(.switchBody(9))
+                        .foregroundStyle(Color.switchMuted)
+                    if record.tables > 0 {
+                        Text("\(record.tables) table\(record.tables == 1 ? "" : "s")")
+                            .font(.switchBody(9))
+                            .foregroundStyle(Color.switchMuted)
+                    }
+                }
             }
         }
         .padding(compact ? 11 : 16)
@@ -604,7 +666,7 @@ private struct CopyRecordCard: View {
 }
 
 private struct CopyRow: View {
-    let record: CopyRecord
+    let record: CaptureHistoryEvent
 
     var body: some View {
         HStack(spacing: 12) {
@@ -614,12 +676,12 @@ private struct CopyRow: View {
                 .overlay(Image(systemName: record.icon).font(.system(size: 12, weight: .semibold)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.excerpt).font(.switchBody(12, weight: .medium)).lineLimit(1)
-                Text("\(record.source) · \(record.time)")
+                Text("\(record.source) · \(record.displayTime)")
                     .font(.switchBody(10))
                     .foregroundStyle(Color.switchMuted)
             }
             Spacer()
-            Text(record.format)
+            Text(record.formatName)
                 .font(.switchBody(10, weight: .semibold))
                 .foregroundStyle(Color.switchMuted)
         }
@@ -628,49 +690,44 @@ private struct CopyRow: View {
     }
 }
 
-private struct CopyRecord: Identifiable {
-    let id = UUID()
-    let source: String
-    let time: String
-    let format: String
-    let excerpt: String
-    let icon: String
-    let color: Color
+private struct HistoryEmptyState: View {
+    let title: String
+    let detail: String
 
-    static let samples = [
-        CopyRecord(
-            source: "Project brief.pdf",
-            time: "8:42 PM",
-            format: "Document",
-            excerpt: "Launch goals, milestones, and the decisions still waiting on owners.",
-            icon: "doc.richtext",
-            color: .switchCoral
-        ),
-        CopyRecord(
-            source: "Quarterly report.pdf",
-            time: "7:18 PM",
-            format: "Spreadsheet",
-            excerpt: "Revenue by region with the original rows and columns preserved.",
-            icon: "tablecells",
-            color: Color(hex: 0xA9D7FF)
-        ),
-        CopyRecord(
-            source: "Research notes.pdf",
-            time: "5:04 PM",
-            format: "Google Docs",
-            excerpt: "Key findings, supporting evidence, and next questions for the team.",
-            icon: "doc.text",
-            color: .switchLime
-        ),
-        CopyRecord(
-            source: "Client summary.pdf",
-            time: "3:36 PM",
-            format: "Message",
-            excerpt: "A concise update ready to share without rebuilding the formatting.",
-            icon: "message",
-            color: Color(hex: 0xD7C2FF)
-        )
-    ]
+    var body: some View {
+        VStack(spacing: 9) {
+            Image(systemName: "clipboard")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(Color.switchMuted)
+            Text(title)
+                .font(.switchBody(13, weight: .bold))
+            Text(detail)
+                .font(.switchBody(11))
+                .foregroundStyle(Color.switchMuted)
+        }
+        .frame(maxWidth: .infinity, minHeight: 112)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private extension CaptureHistoryEvent {
+    var formatName: String {
+        profile == "spreadsheet" ? "Spreadsheet" : "Document"
+    }
+
+    var icon: String {
+        profile == "spreadsheet" ? "tablecells" : "doc.richtext"
+    }
+
+    var color: Color {
+        profile == "spreadsheet" ? Color(hex: 0xA9D7FF) : .switchCoral
+    }
+
+    var displayTime: String {
+        let parser = ISO8601DateFormatter()
+        guard let date = parser.date(from: capturedAt) else { return "Just now" }
+        return date.formatted(date: .omitted, time: .shortened)
+    }
 }
 
 struct FormatsPage: View {

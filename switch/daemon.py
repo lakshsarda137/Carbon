@@ -30,6 +30,7 @@ from . import clipboard
 from . import menubar
 from .capture import capture
 from .config import SETTINGS
+from .history_observer import observe_capture
 from .pipeline import Result, process
 
 # Virtual key codes. The two hotkeys differ only in the letter, so the
@@ -189,12 +190,14 @@ class Daemon:
         log: Log,
         blocked: bool = False,
         menu_bar: bool = True,
+        event_stream=None,
     ):
         self.allow_inference = allow_inference
         self.log = log
         self.results: queue.Queue = queue.Queue()
         self.busy = threading.Lock()
         self.tap = None
+        self.event_stream = event_stream
 
         # -- what the menu bar reads -------------------------------------
         #
@@ -217,7 +220,7 @@ class Daemon:
         try:
             self.log(f"hotkey ({profile})")
             result, saved, cap = run_capture(self.allow_inference, self.log, profile)
-            self.results.put((result, saved, cap))
+            self.results.put((result, saved, cap, profile))
         except Exception as exc:  # never let a failure kill the daemon
             self.log(f"  ! capture failed: {exc!r}")
             # An assignment, not an AppKit call: `drain` moves the icon.
@@ -231,11 +234,12 @@ class Daemon:
     def drain(self) -> None:
         while True:
             try:
-                result, saved, cap = self.results.get_nowait()
+                result, saved, cap, profile = self.results.get_nowait()
             except queue.Empty:
                 break
             try:
                 publish(result, saved, self.log)
+                observe_capture(result, cap, profile, self.event_stream)
                 report(self.log, result)
                 self.note(result, cap)
             except Exception as exc:
@@ -455,14 +459,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--quiet", action="store_true", help="log to file only")
     parser.add_argument(
+        "--ui-events-jsonl",
+        action="store_true",
+        help="write private, bounded capture summaries to standard output",
+    )
+    parser.add_argument(
         "--no-menu-bar",
         action="store_true",
         help="run without the menu bar icon",
     )
     args = parser.parse_args(argv)
 
-    log = Log(SETTINGS.log_path, echo=not args.quiet)
+    log = Log(SETTINGS.log_path, echo=not args.quiet and not args.ui_events_jsonl)
     menu_bar = not args.no_menu_bar
+    event_stream = sys.stdout if args.ui_events_jsonl else None
 
     if not capture_mod.trusted():
         # Prompting is what puts this process in the Accessibility list at all.
@@ -488,7 +498,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.once:
             return 1
         return Daemon(
-            args.allow_inference, log, blocked=True, menu_bar=menu_bar
+            args.allow_inference,
+            log,
+            blocked=True,
+            menu_bar=menu_bar,
+            event_stream=event_stream,
         ).run()
 
     if args.allow_inference and not SETTINGS.can_infer:
@@ -496,12 +510,15 @@ def main(argv: list[str] | None = None) -> int:
         args.allow_inference = False
 
     if args.once:
-        result, saved, _ = run_capture(args.allow_inference, log, args.profile)
+        result, saved, cap = run_capture(args.allow_inference, log, args.profile)
         publish(result, saved, log)
+        observe_capture(result, cap, args.profile, event_stream)
         report(log, result)
         return 0 if result.rendered.text.strip() else 1
 
-    return Daemon(args.allow_inference, log, menu_bar=menu_bar).run()
+    return Daemon(
+        args.allow_inference, log, menu_bar=menu_bar, event_stream=event_stream
+    ).run()
 
 
 if __name__ == "__main__":

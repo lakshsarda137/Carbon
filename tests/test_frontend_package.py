@@ -21,7 +21,11 @@ class FrontendPackageTests(unittest.TestCase):
     def test_native_shell_keeps_the_python_backend_separate(self) -> None:
         self.assertEqual(package.FRONTEND_EXECUTABLE, "Switch")
         self.assertEqual(package.BACKEND_EXECUTABLE, "SwitchBackend")
-        self.assertTrue(package.FRONTEND_SOURCE.is_file())
+        self.assertEqual(
+            {path.name for path in package.FRONTEND_SOURCES},
+            {"SwitchApp.swift", "HistoryBridge.swift"},
+        )
+        self.assertTrue(all(path.is_file() for path in package.FRONTEND_SOURCES))
 
     def test_native_shell_contains_the_promised_user_surfaces(self) -> None:
         source = package.FRONTEND_SOURCE.read_text(encoding="utf-8")
@@ -40,6 +44,15 @@ class FrontendPackageTests(unittest.TestCase):
         ):
             with self.subTest(user_surface=user_surface):
                 self.assertIn(user_surface, source)
+
+    def test_native_shell_drains_private_backend_history_events(self) -> None:
+        source = package.FRONTEND_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn('"--ui-events-jsonl"', source)
+        self.assertIn("Pipe()", source)
+        self.assertIn("readabilityHandler", source)
+        self.assertIn("JSONLineDecoder", source)
+        self.assertIn("HistoryStore.shared", source)
 
     def test_dmg_stage_contains_the_complete_app_and_applications_link(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

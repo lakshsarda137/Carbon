@@ -30,10 +30,18 @@ nothing was captured. Every capture is also logged to `~/Library/Logs/switch.log
 Drop `--allow-inference` to stay entirely offline. Nothing is sent anywhere
 without that flag.
 
-### The menu bar
+### The app and menu bar
 
-Switch has no window. It puts an icon in the menu bar, which is how you tell it
-is running at all, and which of five things it is doing:
+Switch opens as a native macOS app with Home, Copies, Formats, and Settings.
+Home shows the two newest successful captures; Copies shows the complete current
+session with search and Document/Spreadsheet filters. History is kept only in
+memory, newest first, and is capped at 50 entries. **Clear history** removes it
+immediately, and quitting Switch removes it automatically. History rows contain
+only a short excerpt and capture metadata—they do not retain HTML, RTF, images,
+source paths, or a replayable clipboard payload.
+
+The floating status control and menu bar icon show which of five things the
+background service is doing:
 
 | icon | means |
 |---|---|
@@ -43,7 +51,7 @@ is running at all, and which of five things it is doing:
 | ! in a circle | that one came back as plain text, empty, or failed. Stays until the next capture replaces it |
 | ⚠ in a triangle | the hotkeys are doing nothing, because Accessibility has not been granted |
 
-Open it for what the last capture actually did — the document, how much came
+Open the menu for what the last capture actually did — the document, how much came
 back, whether it was rich, how long it took — which is the log's own line
 without the log. It also holds **Open Log**, **Quit Switch**, and, when the
 permission is missing, **Grant Accessibility…**, which opens the right pane of
@@ -109,10 +117,11 @@ both `arm64` and `x86_64` slices.
    Google Docs or Word. Check `~/Library/Logs/switch.log` if no sound plays or the
    result is plain text.
 
-`Switch.app` is a background agent (`LSUIElement`), so it intentionally has no
-Dock icon or normal application window. The menu bar icon is the whole of its
-interface — and it appears whether or not the permission was granted, so a
-launch that cannot do anything yet still has somewhere to say so.
+`Switch.app` has a normal Dock presence and native window. Its bundled Python
+worker remains a background component; it communicates bounded copy summaries
+to the window over a private child-process pipe. The menu bar status remains
+available whether or not Accessibility permission was granted, so a launch that
+cannot capture yet still has somewhere to explain the required setup.
 
 ### Permission
 
