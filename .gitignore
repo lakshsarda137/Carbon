@@ -12,6 +12,10 @@ test_cases/**/*.pdf
 build/
 *.app/
 
+# The build environment. `package.py` ships whichever interpreter runs it, so
+# the venv must be made from one built for an old macOS -- see MIN_MACOS.
+.venv/
+
 # Model sheets written by SWITCH_VLM_DUMP_DIR, and the glyph cache.
 captures/
 

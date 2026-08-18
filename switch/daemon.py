@@ -28,9 +28,11 @@ from AppKit import (
 
 from . import capture as capture_mod
 from . import clipboard
+from . import menubar
 from .capture import capture
 from .config import SETTINGS
 from .history import Entry, History
+from .history_observer import observe_capture
 from .menu import MenuBar
 from .pipeline import Result, process
 
@@ -147,12 +149,12 @@ def wait_for_modifiers_clear(timeout: float = 0.8) -> bool:
 
 def run_capture(
     allow_inference: bool, log: Log, profile: str = "document"
-) -> tuple[Result, list, str]:
+) -> tuple[Result, list, str, object]:
     """Borrow the pasteboard, capture, reconstruct, and return the result.
 
-    The third value is what to call the source in the recent-copies menu: the
-    document if there is one, the application otherwise. It is read here because
-    this is the last place that holds the capture itself.
+    Returns (result, saved_clipboard, source_label, capture_object). The source
+    label names the document in the recent-copies menu; the capture object is
+    what the observer and the menu bar read from.
     """
     saved = clipboard.snapshot()
     original_synthetic = capture_mod.synthetic_copy
@@ -173,6 +175,7 @@ def run_capture(
             process(cap, allow_inference=allow_inference, profile=profile),
             saved,
             source,
+            cap,
         )
     finally:
         capture_mod.synthetic_copy = original_synthetic
@@ -211,16 +214,35 @@ def publish(
 
 
 class Daemon:
-    def __init__(self, allow_inference: bool, log: Log, history_limit: int | None = None):
+    def __init__(
+        self,
+        allow_inference: bool,
+        log: Log,
+        history_limit: int | None = None,
+        blocked: bool = False,
+        menu_bar: bool = True,
+        event_stream=None,
+    ):
         self.allow_inference = allow_inference
         self.log = log
         self.results: queue.Queue = queue.Queue()
         self.busy = threading.Lock()
         self.tap = None
+        self.event_stream = event_stream
         self.history = History(
             SETTINGS.history if history_limit is None else history_limit
         )
         self.menu = MenuBar(self.history, self.replay, log)
+
+        # `blocked` means the hotkeys are not listening: no Accessibility grant,
+        # or no event tap. The daemon stays up anyway so there is something to
+        # look at and somewhere to grant it from.
+        self.blocked = blocked
+        self.menu_bar = menu_bar
+        self.ui = None
+        self.state = menubar.BLOCKED if blocked else menubar.READY
+        self.last: menubar.Last | None = None
+        self._flash_until = 0.0
 
     # -- worker ------------------------------------------------------------
 
@@ -230,12 +252,14 @@ class Daemon:
             return
         try:
             self.log(f"hotkey ({profile})")
-            result, saved, source = run_capture(
+            result, saved, source, cap = run_capture(
                 self.allow_inference, self.log, profile
             )
-            self.results.put((result, saved, source))
+            self.results.put((result, saved, source, cap, profile))
         except Exception as exc:  # never let a failure kill the daemon
             self.log(f"  ! capture failed: {exc!r}")
+            self.last = menubar.Last(at=time.strftime("%H:%M:%S"), outcome="failed")
+            self.state = menubar.DEGRADED
         finally:
             self.busy.release()
 
@@ -244,15 +268,53 @@ class Daemon:
     def drain(self) -> None:
         while True:
             try:
-                result, saved, source = self.results.get_nowait()
+                result, saved, source, cap, profile = self.results.get_nowait()
             except queue.Empty:
-                return
+                break
             try:
                 publish(result, saved, self.log, self.history, source)
+                observe_capture(result, cap, profile, self.event_stream)
                 report(self.log, result)
+                self.note(result, cap)
                 self.menu.refresh()
             except Exception as exc:
                 self.log(f"  ! publish failed: {exc!r}")
+                self.last = menubar.Last(
+                    at=time.strftime("%H:%M:%S"), outcome="failed"
+                )
+                self.state = menubar.DEGRADED
+        self.refresh()
+
+    def note(self, result: Result, cap) -> None:
+        """Reduce the capture to the handful of numbers the menu shows."""
+        r = result.rendered
+        empty = not r.text.strip()
+        source = ""
+        if cap is not None:
+            document = getattr(cap, "document", None)
+            source = document.name if document else (getattr(cap, "app_name", "") or "")
+        self.last = menubar.Last(
+            at=time.strftime("%H:%M:%S"),
+            source=source,
+            chars=len(r.text),
+            tables=result.tables,
+            rich=bool(r.html),
+            ms=round(result.elapsed * 1000),
+            warnings=len(result.warnings),
+            outcome="empty" if empty else "captured",
+        )
+        degraded = empty or not r.html or not result.integrity_ok
+        self.state = menubar.DEGRADED if degraded else menubar.DONE
+        self._flash_until = time.monotonic() + menubar.FLASH_SECONDS
+
+    def refresh(self) -> None:
+        """Put the state on the icon. The only place this process touches AppKit."""
+        if self.blocked:
+            self.state = menubar.BLOCKED
+        elif self.state == menubar.DONE and time.monotonic() >= self._flash_until:
+            self.state = menubar.READY
+        if self.ui is not None:
+            self.ui.set_state(self.state)
 
     def replay(self, entry: Entry) -> None:
         """Put an earlier copy back, exactly as it was published the first time.
@@ -300,6 +362,7 @@ class Daemon:
         )
         flags = Quartz.CGEventGetFlags(event)
         if code in PROFILE_FOR_KEY and (flags & CONSIDERED) == WANTED:
+            self.state = menubar.WORKING
             threading.Thread(
                 target=self._work,
                 args=(PROFILE_FOR_KEY[code],),
@@ -309,38 +372,52 @@ class Daemon:
         return event
 
     def run(self) -> int:
-        # An accessory application: a menu bar item, no Dock icon and no entry
-        # in the app switcher. The bundle says the same thing in its Info.plist
-        # (`LSUIElement`); this covers a run straight from a terminal, where
-        # there is no Info.plist to say it.
+        # The process has to be an application, not just a run loop.
+        #
+        # Opening an application that is *already running* sends it an Apple
+        # Event, and an event arrives as something to be pulled off the
+        # application's own event queue -- which a bare `CFRunLoopRun` never
+        # does. So nothing answered, and double-clicking Switch.app while the
+        # daemon was running failed after the Apple Event timeout with "You
+        # can't open the application "Switch" because it is not responding"
+        # (-1712, errAETimeout).
+        #
+        # `NSApplication.run` pumps that queue and hands the event to AppKit's
+        # own handler. It runs the same main run loop, so the tap source and
+        # the publishing timer below are unaffected -- including while a menu
+        # is open, which is why both are registered in the common modes.
         app = NSApplication.sharedApplication()
         app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
-
-        self.tap = Quartz.CGEventTapCreate(
-            Quartz.kCGSessionEventTap,
-            Quartz.kCGHeadInsertEventTap,
-            Quartz.kCGEventTapOptionDefault,
-            Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
-            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
-            | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseUp),
-            self.on_event,
-            None,
-        )
-        if not self.tap:
-            self.log(
-                "! could not create the event tap. Grant Accessibility to the "
-                "app running this (Terminal, iTerm, ...) in System Settings > "
-                "Privacy & Security > Accessibility, then start it again."
-            )
-            return 1
-
-        source = Quartz.CFMachPortCreateRunLoopSource(None, self.tap, 0)
         loop = Quartz.CFRunLoopGetCurrent()
-        Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
-        Quartz.CGEventTapEnable(self.tap, True)
+
+        if not self.blocked:
+            self.tap = Quartz.CGEventTapCreate(
+                Quartz.kCGSessionEventTap,
+                Quartz.kCGHeadInsertEventTap,
+                Quartz.kCGEventTapOptionDefault,
+                Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+                | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
+                | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseUp),
+                self.on_event,
+                None,
+            )
+            if self.tap:
+                source = Quartz.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+                Quartz.CFRunLoopAddSource(loop, source, Quartz.kCFRunLoopCommonModes)
+                Quartz.CGEventTapEnable(self.tap, True)
+            else:
+                self.log(
+                    "! could not create the event tap. Grant Accessibility to the "
+                    "app running this (Terminal, iTerm, ...) in System Settings > "
+                    "Privacy & Security > Accessibility, then start it again."
+                )
+                self.blocked = True
+                self.state = menubar.BLOCKED
 
         # Results are published from the main thread; this timer is what gets
-        # them there without the worker touching AppKit.
+        # them there without the worker touching AppKit. It carries the icon
+        # too -- `drain` ends by putting the current state on it, so the same
+        # tick that publishes a capture is the one that reports it.
         Quartz.CFRunLoopAddTimer(
             loop,
             Quartz.CFRunLoopTimerCreate(
@@ -353,15 +430,26 @@ class Daemon:
         try:
             self.menu.install()
         except Exception as exc:
-            # A missing menu is a lost convenience; the hotkey is the product.
             self.log(f"  ! no menu bar item: {exc!r}")
 
-        self.log(
-            f"ready — ⌥⇧C document, ⌥⇧D Google Docs, ⌥⇧S spreadsheet, ⌥⇧W message"
-            f"  (inference {'on' if self.allow_inference else 'off'}, "
-            f"model {SETTINGS.model if self.allow_inference else '-'}, "
-            f"history {self.history.limit or 'off'})"
-        )
+        if self.menu_bar:
+            try:
+                self.ui = menubar.StatusUI(self)
+            except Exception as exc:
+                self.log(f"  ! the menu bar item could not be created: {exc!r}")
+
+        if self.blocked:
+            self.log(
+                "waiting — the hotkeys do nothing until Accessibility is granted."
+                + (" Switch is in the menu bar." if self.ui is not None else "")
+            )
+        else:
+            self.log(
+                f"ready — ⌥⇧C document, ⌥⇧D Google Docs, ⌥⇧S spreadsheet, ⌥⇧W message"
+                f"  (inference {'on' if self.allow_inference else 'off'}, "
+                f"model {SETTINGS.model if self.allow_inference else '-'}, "
+                f"history {self.history.limit or 'off'})"
+            )
         self.log(f"log: {self.log.path}")
 
         # Ctrl-C from a terminal. The event loop below is Objective-C and blocks
@@ -369,10 +457,6 @@ class Daemon:
         # bytecode -- which the 0.05s timer above guarantees it does.
         signal.signal(signal.SIGINT, lambda *_: app.terminate_(None))
         try:
-            # Not CFRunLoopRun: a menu needs an application to dispatch its
-            # events. This drives the same main run loop, so the tap and the
-            # timer above are unaffected -- including while a menu is open,
-            # which is why both are registered in the common modes.
             app.run()
         except KeyboardInterrupt:
             pass
@@ -428,14 +512,23 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--quiet", action="store_true", help="log to file only")
+    parser.add_argument(
+        "--ui-events-jsonl",
+        action="store_true",
+        help="write private, bounded capture summaries to standard output",
+    )
+    parser.add_argument(
+        "--no-menu-bar",
+        action="store_true",
+        help="run without the menu bar icon",
+    )
     args = parser.parse_args(argv)
 
-    log = Log(SETTINGS.log_path, echo=not args.quiet)
+    log = Log(SETTINGS.log_path, echo=not args.quiet and not args.ui_events_jsonl)
+    menu_bar = not args.no_menu_bar
+    event_stream = sys.stdout if args.ui_events_jsonl else None
 
     if not capture_mod.trusted():
-        # Prompting is what puts this process in the Accessibility list at all.
-        # Without it a bundle launched by Launch Services never appears there,
-        # so there is nothing for the user to switch on.
         bundle = Path(sys.executable)
         for parent in Path(__file__).resolve().parents:
             if parent.suffix == ".app":
@@ -448,21 +541,35 @@ def main(argv: list[str] | None = None) -> int:
             "Accessibility, then start it again. The grant is per application, "
             "so granting it to a terminal does not cover the bundle."
         )
-        return 1
+        if args.once:
+            return 1
+        return Daemon(
+            args.allow_inference,
+            log,
+            history_limit=args.history,
+            blocked=True,
+            menu_bar=menu_bar,
+            event_stream=event_stream,
+        ).run()
 
     if args.allow_inference and not SETTINGS.can_infer:
         log("! --allow-inference given but OPENAI_API_KEY is not set; staying local")
         args.allow_inference = False
 
     if args.once:
-        # No history here: one capture, one paste, and the process is gone
-        # before anything could be chosen from a menu.
-        result, saved, _source = run_capture(args.allow_inference, log, args.profile)
+        result, saved, _source, cap = run_capture(args.allow_inference, log, args.profile)
         publish(result, saved, log)
+        observe_capture(result, cap, args.profile, event_stream)
         report(log, result)
         return 0 if result.rendered.text.strip() else 1
 
-    return Daemon(args.allow_inference, log, args.history).run()
+    return Daemon(
+        args.allow_inference,
+        log,
+        history_limit=args.history,
+        menu_bar=menu_bar,
+        event_stream=event_stream,
+    ).run()
 
 
 if __name__ == "__main__":

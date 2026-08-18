@@ -16,6 +16,13 @@ PyMuPDF==1.22.5
 # HTML->RTF importer.
 pyobjc-framework-Cocoa
 pyobjc-framework-Quartz
+pyobjc-framework-ApplicationServices
+
+# The Accessibility API. It used to arrive underneath Quartz and no longer does
+# -- pyobjc 12 ships `ApplicationServices` (and `CoreText` under it) as its own
+# distribution, so a fresh install without this line builds a bundle that cannot
+# read a selection at all.
+pyobjc-framework-ApplicationServices
 
 # Embedded font tables, for recovering glyphs a PDF writer mapped to U+0000.
 fonttools

@@ -93,11 +93,47 @@ without it — and it is not free: measured 2026-08-10, two calls on one page co
 **12.1 seconds**, and both were correctly rejected for scoring under the 0.90
 bar. The deterministic path handles more than it used to.
 
+### The app and menu bar
+
+Switch opens as a native macOS app with Home, Copies, Formats, and Settings.
+Home shows the two newest successful captures; Copies shows the complete current
+session with search and Document/Spreadsheet filters. History is kept only in
+memory, newest first, and is capped at 50 entries. **Clear history** removes it
+immediately, and quitting Switch removes it automatically. History rows contain
+only a short excerpt and capture metadata—they do not retain HTML, RTF, images,
+source paths, or a replayable clipboard payload.
+
+The floating status control and menu bar icon show which of five things the
+background service is doing:
+
+| icon | means |
+|---|---|
+| 🗎 document on a clipboard | running, waiting for the hotkey |
+| ⋯ in a circle | capturing right now |
+| ✓ in a circle | that one came back with its formatting — clears after a second |
+| ! in a circle | that one came back as plain text, empty, or failed. Stays until the next capture replaces it |
+| ⚠ in a triangle | the hotkeys are doing nothing, because Accessibility has not been granted |
+
+Open the menu for what the last capture actually did — the document, how much came
+back, whether it was rich, how long it took — which is the log's own line
+without the log. It also holds **Open Log**, **Quit Switch**, and, when the
+permission is missing, **Grant Accessibility…**, which opens the right pane of
+System Settings.
+
+`--no-menu-bar` runs without it.
+
+The permission is worth one note. Granting it to a **running** daemon does not
+take effect: macOS reads the grant when a process first connects, so Switch has
+to be restarted afterwards. The menu says so rather than claiming to be ready,
+and offers **Restart Switch** when it is running as a bundle.
+
 ### As an app bundle
 
 ```bash
 python3 package.py                      # builds ~/Applications/Switch.app
 python3 package.py --universal          # keep Intel too, roughly +20MB
+python3 package.py --prefix build --no-register --dmg
+                                        # builds build/Switch.app + Switch.dmg
 open -a ~/Applications/Switch.app
 ```
 
@@ -124,6 +160,40 @@ On the other Mac: drag `Switch.app` to `/Applications`, then
 Accessibility (System Settings → Privacy & Security), quit and reopen. To
 update: quit the running copy (`pkill -f Switch.app`), delete the app, remove
 its Accessibility entry (every build is signed differently), then install again.
+
+### Test the DMG on another Mac
+
+The DMG is for a controlled test on a Mac whose user trusts the person who built
+it. The default build is Apple Silicon-only; use `--universal` only when the
+Python runtime and every native dependency used for the build actually contain
+both `arm64` and `x86_64` slices.
+
+1. Send `build/Switch.dmg` to the test Mac and open it.
+2. Drag `Switch.app` onto the Applications shortcut.
+3. Because this build is ad-hoc signed and not notarized, macOS may block the
+   first launch. Control-click `/Applications/Switch.app`, choose **Open**, and
+   confirm only if the tester trusts the build. If that override is unavailable,
+   a controlled tester can remove the quarantine attribute explicitly:
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Switch.app
+   ```
+
+   Do not use that command for a DMG from an untrusted source. Public or wider
+   beta distribution should use Developer ID signing and Apple notarization
+   instead.
+4. Start the app, then enable **Switch** in System Settings → Privacy & Security
+   → Accessibility. Quit and reopen it after granting permission; the permission
+   is read only at startup.
+5. Open a text-based PDF in Preview, select text, press **⌥⇧C**, and paste into
+   Google Docs or Word. Check `~/Library/Logs/switch.log` if no sound plays or the
+   result is plain text.
+
+`Switch.app` has a normal Dock presence and native window. Its bundled Python
+worker remains a background component; it communicates bounded copy summaries
+to the window over a private child-process pipe. The menu bar status remains
+available whether or not Accessibility permission was granted, so a launch that
+cannot capture yet still has somewhere to explain the required setup.
 
 ### Permission
 
@@ -534,6 +604,7 @@ there. `CLAUDE.md` has all of these arguments in full.
 | `clipboard.py` | Multi-representation pasteboard read/write |
 | `pipeline.py` | Merges the evidence layers; chooses candidate pages and locates the selection |
 | `daemon.py` | Hotkeys, destination profiles, threading, feedback |
+| `menubar.py` | The status item: what state the icon shows and what the menu says |
 
 `package.py` builds the app bundle: a compiled launcher, the interpreter copied
 in beside it, ad-hoc signed.

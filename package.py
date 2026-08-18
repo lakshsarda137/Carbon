@@ -30,6 +30,7 @@ What goes inside:
     python3 package.py                    # ~/Applications, arm64 only
     python3 package.py --universal        # keep x86_64 too, roughly +20MB
     python3 package.py --prefix ./build
+    python3 package.py --prefix ./build --no-register --dmg
 
 Prints the bundle path and its size. Re-running replaces the bundle in place.
 """
@@ -44,6 +45,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -253,6 +255,41 @@ def build(prefix: Path, universal: bool = False) -> Path:
     return app
 
 
+def create_dmg(app: Path, output: Path) -> Path:
+    """Put a built app and an Applications shortcut in a compressed DMG."""
+    app = app.expanduser().resolve()
+    output = output.expanduser().resolve()
+    if not app.is_dir():
+        raise SystemExit(f"application bundle not found: {app}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="switch-dmg-") as temporary:
+        staging = Path(temporary) / "Switch"
+        staging.mkdir()
+        shutil.copytree(app, staging / app.name, symlinks=True)
+        (staging / "Applications").symlink_to("/Applications")
+        result = subprocess.run(
+            [
+                "/usr/bin/hdiutil",
+                "create",
+                "-volname",
+                "Switch",
+                "-srcfolder",
+                str(staging),
+                "-ov",
+                "-format",
+                "UDZO",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise SystemExit(f"hdiutil failed:\n{result.stderr.strip()[:400]}")
+    return output
+
+
 def stdlib_dirname() -> str:
     return f"python{sys.version_info.major}.{sys.version_info.minor}"
 
@@ -293,16 +330,21 @@ def embed_runtime(macos: Path, runtime: Path) -> None:
 
     zip_stdlib(target_stdlib)
 
-    # The interpreter, and the dylib it is nothing without. CPython extension
-    # modules resolve their Python symbols from the host process rather than by
-    # linking (`otool -L _fitz.so` names only libSystem and libc++), so this one
-    # relink is the whole of the relocation work.
-    shutil.copy2(interpreter_binary(), macos / "python3")
+    embed_interpreter(macos)
+
+
+def embed_interpreter(macos: Path) -> None:
+    """Copy CPython and relocate its shared library when it has one."""
+    source = interpreter_binary()
+    shutil.copy2(source, macos / "python3")
     (macos / "python3").chmod(0o755)
 
-    dylib = dylib_path(macos / "python3")
+    dylib = dylib_path(source)
     if dylib is None:
-        raise SystemExit("could not find the CPython dylib that python3 links against")
+        # Standalone CPython distributions can link the runtime statically into
+        # the executable. There is no external load command to relocate, and
+        # extension modules resolve their Python symbols from the executable.
+        return
     shutil.copy2(dylib, macos / "Python")
     (macos / "Python").chmod(0o755)
     run(
@@ -382,6 +424,17 @@ def dylib_path(binary: Path) -> Path | None:
     return None
 
 
+def site_package_source(module_path: str) -> tuple[str, Path] | None:
+    """Return the top-level import name and source represented by a module file."""
+    prefix, marker, tail = module_path.partition("site-packages/")
+    if not marker or not tail:
+        return None
+    top = tail.split("/", 1)[0]
+    source = Path(prefix) / "site-packages" / top
+    name = Path(top).stem if top.endswith(".py") else top
+    return name, source
+
+
 def dependency_closure() -> dict[str, Path]:
     """Import the seeds in a subprocess and report every package that got loaded.
 
@@ -390,6 +443,7 @@ def dependency_closure() -> dict[str, Path]:
     """
     probe = (
         "import sys, importlib\n"
+        "from package import site_package_source\n"
         f"for name in {SEEDS!r}:\n"
         "    importlib.import_module(name)\n"
         "found = {}\n"
@@ -397,15 +451,9 @@ def dependency_closure() -> dict[str, Path]:
         "    path = getattr(module, '__file__', None)\n"
         "    if not path or 'site-packages' not in path:\n"
         "        continue\n"
-        # Report where the top-level package actually is, rather than trying to
-        # rebuild the path from its name. Splitting on "site-packages/" gives the
-        # directory *containing* site-packages, so the caller then looked for
-        # ".../lib/python3.11/AppKit" and the build died on the first package
-        # whose name it could not find as a bare module file beside the stdlib.
-        "    head, _, tail = path.partition('site-packages/')\n"
-        "    top = tail.split('/')[0]\n"
-        "    source = head + 'site-packages/' + top\n"
-        "    found.setdefault(top.removesuffix('.py'), source)\n"
+        "    source = site_package_source(path)\n"
+        "    if source is not None:\n"
+        "        found.setdefault(source[0], str(source[1]))\n"
         "print(repr(found))\n"
     )
     result = subprocess.run(
@@ -428,9 +476,11 @@ def embed_packages(site: Path) -> None:
     """Copy the discovered dependency closure into the bundle's site-packages."""
     site.mkdir(parents=True)
     for name, source in dependency_closure().items():
-        if not source.is_dir():
-            shutil.copy2(source.with_suffix(".py"), site / f"{name}.py")
+        if source.is_file():
+            shutil.copy2(source, site / source.name)
             continue
+        if not source.is_dir():
+            raise SystemExit(f"dependency source not found: {source}")
         ignore = JUNK
         if name == "fontTools":
             ignore = shutil.ignore_patterns(
@@ -534,6 +584,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-register", action="store_true", help="build only, do not register"
     )
+    parser.add_argument(
+        "--dmg",
+        action="store_true",
+        help="also create Switch.dmg beside the application bundle",
+    )
+    parser.add_argument(
+        "--dmg-output",
+        type=Path,
+        help="DMG output path (implies --dmg; default <prefix>/Switch.dmg)",
+    )
     args = parser.parse_args(argv)
 
     args.prefix.mkdir(parents=True, exist_ok=True)
@@ -541,6 +601,9 @@ def main(argv: list[str] | None = None) -> int:
     size = sum(f.stat().st_size for f in app.rglob("*") if f.is_file())
     print(app)
     print(f"{size / 1e6:.1f} MB")
+    if args.dmg or args.dmg_output:
+        dmg = create_dmg(app, args.dmg_output or args.prefix / "Switch.dmg")
+        print(dmg)
     if not args.no_register:
         print(register(app))
     return 0
