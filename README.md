@@ -198,3 +198,9 @@ that build their own PDF (such as `case_divider_through_a_space`) always run.
 - **Google Docs cannot receive pictures** through its own format, so ⌥⇧D falls
   back to the normal copy when a selection is mostly images.
 - **Other PDF viewers.** Switch is built and tested against Preview.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
