@@ -385,6 +385,19 @@ class Result:
     # human at the trackpad. These two numbers separate them in one line.
     reported: int = 0
     recovered: int = 0
+    # What the paste was built from, kept so the user can rearrange it and
+    # copy again (`switch/editor.py`). The blocks are the structure the
+    # renderer drew; the runs are what the checks were run against; the
+    # shading is the page's own backdrop. All in memory, all for this one
+    # capture, none of it read by anything but the editor.
+    blocks: list = field(default_factory=list)
+    captured_runs: list = field(default_factory=list)
+    shading: object = None
+    profile: str = "document"
+    # Per page, everything the analysis was given -- the lines, the drawn rules,
+    # marks, bands, boxes, list depths, pictures and the page's size -- so the
+    # editor can move a line and read the page again with the same rules.
+    pages_analysed: list = field(default_factory=list)
 
 
 ANCHOR = 60
@@ -806,6 +819,7 @@ def process(
 
     blocks = []
     captured_runs: list[Run] = []
+    pages_analysed: list = []
     raw_captured_parts: list[str] = []
     calls = 0
     tables = 0
@@ -957,6 +971,20 @@ def process(
             )
         warnings.extend(analysis.warnings)
         analysed.append((pageno, analysis, rules, marks))
+        page_rect = doc[pageno].rect
+        pages_analysed.append(
+            {
+                "pageno": pageno,
+                "lines": lines,
+                "rules": rules,
+                "marks": marks,
+                "bands": bands,
+                "boxes": boxes,
+                "page_depths": _page_list_depths(doc, pageno, lines, marks),
+                "pictures": pictures,
+                "size": (float(page_rect.width), float(page_rect.height)),
+            }
+        )
 
     # Ambiguous regions are adjudicated together rather than one page at a time.
     # The questions are independent, so asking them in sequence would make the
@@ -1159,4 +1187,9 @@ def process(
         integrity_ok=ok,
         reported=reported,
         recovered=recovered,
+        blocks=blocks,
+        captured_runs=captured_runs,
+        shading=shading,
+        profile=profile,
+        pages_analysed=pages_analysed,
     )

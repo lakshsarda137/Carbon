@@ -1,0 +1,449 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Switch — fix this copy</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --ink: #20211e; --muted: #706f68; --canvas: #f2f0e9; --card: #ffffff;
+    --line: rgba(32,33,30,.14); --lime: #ddf477; --coral: #ff8067; --green: #2d9a68;
+    --blue: #2f6fed; --blue-soft: rgba(47,111,237,.10);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 14px/1.45 "Avenir Next", -apple-system, Helvetica, Arial, sans-serif; color: var(--ink); background: var(--canvas); display: flex; flex-direction: column; overflow: hidden; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 18px; background: var(--card); border-bottom: 1px solid var(--line); z-index: 20; box-shadow: 0 1px 0 rgba(0,0,0,.02); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 700; }
+  header .src { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  #status { color: var(--muted); font-size: 12px; min-width: 90px; text-align: right; }
+  button { font: inherit; font-size: 13px; font-weight: 600; color: var(--ink); background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: var(--canvas); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button.primary:hover { background: #000; }
+  button.mini { padding: 3px 9px; font-size: 12px; font-weight: 600; border-radius: 7px; }
+  button.mini.on { background: var(--blue-soft); border-color: var(--blue); color: var(--blue); }
+
+  main { flex: 1; display: grid; grid-template-columns: 1.15fr 1fr; min-height: 0; }
+  #stage { position: relative; overflow: auto; padding: 20px 26px 120px; }
+  #previewPane { border-left: 1px solid var(--line); background: #e7e5dd; overflow: auto; padding: 16px 18px; }
+  #previewPane h2 { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; font-weight: 700; }
+  #preview { width: 100%; height: calc(100vh - 150px); border: 1px solid var(--line); background: #fff; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.04); }
+  #warnings { margin: 10px 0 0; padding: 0; list-style: none; color: var(--muted); font-size: 12px; }
+  #warnings li::before { content: "! "; color: var(--coral); font-weight: 700; }
+  #banner { display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: #fde7e2; color: #8a2a17; font-weight: 600; }
+  #banner.show { display: block; }
+  .tip { color: var(--muted); font-size: 12.5px; margin: 0 0 16px; max-width: 60ch; }
+  .tip b { color: var(--ink); }
+
+  /* a block is a card that looks like what it will paste */
+  .block { position: relative; background: var(--card); border: 1px solid transparent; border-radius: 12px; margin: 0; padding: 10px 14px 10px 30px; transition: border-color .12s, box-shadow .12s; }
+  .block:hover { border-color: var(--line); box-shadow: 0 2px 10px rgba(0,0,0,.05); }
+  .block.picked { border-color: var(--blue); box-shadow: 0 8px 26px rgba(47,111,237,.18); }
+  .block.opaque { color: var(--muted); font-style: italic; background: repeating-linear-gradient(45deg, #fafafa, #fafafa 8px, #f4f4f2 8px, #f4f4f2 16px); }
+  /* the whole-block drag grip */
+  .grip { position: absolute; left: 6px; top: 8px; bottom: 8px; width: 18px; border-radius: 6px; cursor: grab; display: flex; align-items: center; justify-content: center; color: #c7c6c0; }
+  .grip:hover { background: var(--canvas); color: var(--muted); }
+  .grip svg { width: 10px; height: 20px; }
+  .block:hover .grip { color: var(--muted); }
+  /* hover toolbar */
+  .bar { position: absolute; right: 8px; top: -13px; display: none; gap: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 3px; box-shadow: 0 4px 14px rgba(0,0,0,.10); z-index: 4; }
+  .block:hover .bar, .bar.open { display: flex; }
+  .bar .tag { align-self: center; font-size: 9px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); font-weight: 700; padding: 0 4px; }
+
+  /* rendered content — resembles the paste */
+  .block .content { min-height: 20px; }
+  .para { }
+  .para.heading .line { font-weight: 700; font-size: 1.12em; }
+  .para.listitem { padding-left: 20px; }
+  .para.listitem::before { content: "•"; position: absolute; left: 32px; color: var(--muted); }
+  .line { }
+  .piece { cursor: grab; border-radius: 4px; padding: 0 1px; margin-right: .28em; transition: background .1s; }
+  .piece:hover { background: #fff3c4; box-shadow: inset 0 -2px 0 #f0d048; }
+  .piece.sel { background: var(--blue-soft); box-shadow: inset 0 -2px 0 var(--blue); }
+  .piece.dragging { opacity: .3; }
+  .piece.blank { color: #c9c8c2; }
+  .piece.splitting { background: #fff8dc; cursor: default; }
+  .piece .cut { color: var(--blue); cursor: pointer; font-weight: 800; padding: 0 1px; }
+  .piece .cut:hover { background: var(--blue); color: #fff; border-radius: 3px; }
+  .sep { color: transparent; }
+
+  table.grid { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 2px 0; }
+  table.grid td { border: 1px solid rgba(32,33,30,.28); vertical-align: top; padding: 5px 6px; }
+  table.grid.noborders td { border: 1px dashed rgba(32,33,30,.16); }
+  table.grid tr.head td { background: #f3f1e9; font-weight: 700; }
+  .cell { min-height: 22px; }
+  .cell.empty { color: #cbcac4; }
+  .cell.drop, .line.drop, .beside.drop { outline: 2px solid var(--blue); outline-offset: 1px; border-radius: 4px; background: var(--blue-soft); }
+  .colctl { border: none !important; padding: 0 !important; width: 22px; text-align: center; vertical-align: middle; }
+  .beside { margin-top: 6px; border-top: 1px dashed var(--line); padding-top: 4px; }
+
+  /* drop line between blocks */
+  .slot { height: 12px; position: relative; }
+  .slot .rail { position: absolute; left: 8px; right: 8px; top: 50%; height: 3px; transform: translateY(-50%); border-radius: 3px; background: transparent; }
+  .slot.drop .rail { background: var(--blue); box-shadow: 0 0 0 4px var(--blue-soft); }
+  .slot .plus { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 22px; height: 22px; border-radius: 50%; padding: 0; font-size: 15px; line-height: 20px; opacity: 0; z-index: 3; }
+  .slot:hover .plus { opacity: 1; }
+  .slot .menu { position: absolute; left: 50%; top: 100%; transform: translateX(-50%); z-index: 8; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px; display: none; gap: 6px; align-items: center; box-shadow: 0 8px 24px rgba(0,0,0,.14); white-space: nowrap; }
+  .slot .menu.show { display: flex; }
+  .slot .menu input { width: 40px; font: inherit; padding: 3px 5px; border: 1px solid var(--line); border-radius: 6px; }
+  .divider-line { border-top: 2px solid rgba(32,33,30,.45); }
+  .block img { max-height: 84px; max-width: 100%; display: block; }
+
+  #ghost { position: fixed; pointer-events: none; z-index: 100; padding: 5px 12px; background: var(--card); border: 1px solid var(--blue); border-radius: 9px; box-shadow: 0 10px 30px rgba(0,0,0,.22); max-width: 340px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: none; font-weight: 600; }
+  #ghost.block-ghost { background: var(--blue); color: #fff; }
+  #toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 11px 18px; border-radius: 999px; font-weight: 600; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 50; }
+  #toast.show { opacity: 1; }
+</style>
+
+<header>
+  <h1>Fix this copy</h1>
+  <span class="src" id="source"></span>
+  <span class="spacer"></span>
+  <span id="status">loading…</span>
+  <button id="undo" title="Undo (⌘Z)">Undo</button>
+  <button id="reset" title="Back to how it was captured">Reset</button>
+  <button id="copy" class="primary" title="Put this arrangement on the clipboard">Copy again</button>
+</header>
+<main>
+  <section id="stage">
+    <div id="banner"></div>
+    <p class="tip">Grab the <b>⋮⋮ handle</b> to move a whole area anywhere. Drag a word to move just that. <b>Double-click</b> a word to cut it. Hover a card for its controls; the <b>+</b> between cards adds a paragraph or table.</p>
+    <div id="tree"></div>
+  </section>
+  <section id="previewPane">
+    <h2>What will paste</h2>
+    <iframe id="preview" sandbox="allow-same-origin" title="preview"></iframe>
+    <ul id="warnings"></ul>
+  </section>
+</main>
+<div id="ghost"></div>
+<div id="toast"></div>
+
+<script>
+(() => {
+  const token = new URLSearchParams(location.search).get('t') || '';
+  const api = (path, body) => fetch(path + (path.includes('?') ? '' : '?') + 't=' + encodeURIComponent(token), body === undefined
+    ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(async r => { const j = await r.json().catch(() => ({ ok: false, error: r.statusText })); if (!r.ok && !j.error) j.error = r.statusText; j._status = r.status; return j; });
+
+  let tree = null;
+  let undo = [];
+  let selected = new Set();
+  let previewTimer = null;
+  const $ = (s, el = document) => el.querySelector(s);
+  const treeEl = $('#tree'), statusEl = $('#status'), ghost = $('#ghost'), toastEl = $('#toast');
+  const GRIP = '<svg viewBox="0 0 10 20"><g fill="currentColor"><circle cx="3" cy="4" r="1.4"/><circle cx="7" cy="4" r="1.4"/><circle cx="3" cy="10" r="1.4"/><circle cx="7" cy="10" r="1.4"/><circle cx="3" cy="16" r="1.4"/><circle cx="7" cy="16" r="1.4"/></g></svg>';
+
+  const setStatus = t => { statusEl.textContent = t; };
+  const toast = t => { toastEl.textContent = t; toastEl.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => toastEl.classList.remove('show'), 2600); };
+  const banner = t => { const b = $('#banner'); b.textContent = t || ''; b.classList.toggle('show', !!t); };
+  const snapshot = () => { undo.push(JSON.stringify(tree)); if (undo.length > 80) undo.shift(); $('#undo').disabled = false; };
+  const commit = () => { render(); schedulePreview(); };
+
+  // ---- model access -------------------------------------------------------
+  function locate(pid) {
+    for (let bi = 0; bi < tree.blocks.length; bi++) {
+      const b = tree.blocks[bi];
+      if (b.type === 'paragraph') {
+        for (let r = 0; r < b.rows.length; r++) {
+          const i = b.rows[r].findIndex(p => p.id === pid);
+          if (i >= 0) return { list: b.rows[r], i };
+        }
+      } else if (b.type === 'table') {
+        for (let r = 0; r < b.rows.length; r++) for (let c = 0; c < b.rows[r].length; c++) {
+          const i = b.rows[r][c].pieces.findIndex(p => p.id === pid);
+          if (i >= 0) return { list: b.rows[r][c].pieces, i };
+        }
+        const i = b.beside.findIndex(p => p.id === pid);
+        if (i >= 0) return { list: b.beside, i };
+      }
+    }
+    return null;
+  }
+  const pieceById = pid => { const at = locate(pid); return at ? at.list[at.i] : null; };
+  function detach(pid) { const at = locate(pid); if (!at) return null; return at.list.splice(at.i, 1)[0]; }
+  function tidy() {
+    for (const b of tree.blocks) if (b.type === 'paragraph') b.rows = b.rows.filter(r => r.length);
+    tree.blocks = tree.blocks.filter(b => b.type !== 'paragraph' || b.rows.length);
+  }
+  const blank = p => !p.text.trim();
+  function orderedIds(ids) {
+    const set = new Set(ids), out = [];
+    for (const b of tree.blocks) {
+      if (b.type === 'paragraph') b.rows.forEach(r => r.forEach(p => set.has(p.id) && out.push(p.id)));
+      else if (b.type === 'table') { b.rows.forEach(r => r.forEach(c => c.pieces.forEach(p => set.has(p.id) && out.push(p.id)))); b.beside.forEach(p => set.has(p.id) && out.push(p.id)); }
+    }
+    return out;
+  }
+
+  // ---- render -------------------------------------------------------------
+  function render() {
+    treeEl.innerHTML = '';
+    treeEl.appendChild(slotEl(0));
+    tree.blocks.forEach((b, i) => { treeEl.appendChild(blockEl(b, i)); treeEl.appendChild(slotEl(i + 1)); });
+  }
+
+  function slotEl(index) {
+    const s = document.createElement('div');
+    s.className = 'slot'; s.dataset.slot = index;
+    const rail = document.createElement('div'); rail.className = 'rail'; s.append(rail);
+    const plus = document.createElement('button'); plus.className = 'mini plus'; plus.textContent = '+'; plus.title = 'Insert a paragraph or table here';
+    const menu = document.createElement('div'); menu.className = 'menu';
+    const para = document.createElement('button'); para.className = 'mini'; para.textContent = 'Paragraph';
+    const rows = document.createElement('input'); rows.type = 'number'; rows.min = 1; rows.value = 2;
+    const cols = document.createElement('input'); cols.type = 'number'; cols.min = 1; cols.value = 3;
+    const tbl = document.createElement('button'); tbl.className = 'mini'; tbl.textContent = 'Table';
+    menu.append(para, document.createTextNode(' '), rows, document.createTextNode('×'), cols, tbl);
+    plus.onclick = e => { e.stopPropagation(); document.querySelectorAll('.slot .menu.show').forEach(m => m !== menu && m.classList.remove('show')); menu.classList.toggle('show'); };
+    para.onclick = () => { snapshot(); tree.blocks.splice(index, 0, { type: 'paragraph', kind: 'paragraph', level: 0, marker: '', rows: [] }); commit(); };
+    tbl.onclick = () => { const r = Math.max(1, Math.min(50, +rows.value || 1)), c = Math.max(1, Math.min(20, +cols.value || 1)); snapshot();
+      tree.blocks.splice(index, 0, { type: 'table', borders: true, header_rows: 0, method: 'edited', beside: [], rows: Array.from({ length: r }, () => Array.from({ length: c }, () => ({ pieces: [] }))) }); commit(); };
+    s.append(plus, menu);
+    return s;
+  }
+
+  function tool(label, title, on, fn) {
+    const b = document.createElement('button'); b.className = 'mini' + (on ? ' on' : ''); b.textContent = label; b.title = title;
+    b.onclick = e => { e.stopPropagation(); fn(); }; return b;
+  }
+
+  function blockEl(b, bi) {
+    const card = document.createElement('div'); card.className = 'block' + (b.type === 'divider' || b.type === 'picture' || b.type === 'boxgrid' ? ' opaque' : ''); card.dataset.bi = bi;
+    const grip = document.createElement('div'); grip.className = 'grip'; grip.innerHTML = GRIP; grip.title = 'Drag to move this whole area';
+    grip.addEventListener('pointerdown', e => startDrag(e, { block: bi }));
+    card.append(grip);
+
+    const bar = document.createElement('div'); bar.className = 'bar';
+    const move = d => () => { const j = bi + d; if (j < 0 || j >= tree.blocks.length) return; snapshot(); [tree.blocks[bi], tree.blocks[j]] = [tree.blocks[j], tree.blocks[bi]]; commit(); };
+    const content = document.createElement('div'); content.className = 'content';
+
+    if (b.type === 'paragraph') {
+      const tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = { paragraph: 'Text', heading: 'Heading', listitem: 'List' }[b.kind]; bar.append(tag);
+      bar.append(
+        tool('Text', 'Plain paragraph', b.kind === 'paragraph', () => { snapshot(); b.kind = 'paragraph'; b.marker = ''; b.level = 0; commit(); }),
+        tool('• List', 'Bulleted item', b.kind === 'listitem', () => { snapshot(); b.kind = 'listitem'; if (!b.marker) b.marker = '*'; commit(); }),
+        tool('H', 'Heading', b.kind === 'heading', () => { snapshot(); b.kind = 'heading'; b.marker = ''; if (!b.level) b.level = 3; commit(); }));
+      const prev = tree.blocks[bi - 1];
+      if (prev && prev.type === 'paragraph') bar.append(tool('⌃ Merge up', 'Join with the card above', false, () => { snapshot(); prev.rows.push(...b.rows); tree.blocks.splice(bi, 1); commit(); }));
+      if (b.rows.length > 1 || b.rows.some(r => r.length > 1)) bar.append(tool('▦ Table', 'Turn these lines into a table', false, () => {
+        snapshot(); const n = Math.max(...b.rows.map(r => r.length));
+        tree.blocks[bi] = { type: 'table', borders: true, header_rows: 0, method: 'edited', beside: [], rows: b.rows.map(r => Array.from({ length: n }, (_, c) => ({ pieces: r[c] ? [r[c]] : [] }))) }; commit(); }));
+      if (!b.rows.length) bar.append(tool('✕', 'Remove empty card', false, () => { snapshot(); tree.blocks.splice(bi, 1); commit(); }));
+
+      const para = document.createElement('div'); para.className = 'para ' + b.kind;
+      if (!b.rows.length) { const e = document.createElement('div'); e.className = 'line drop-line'; e.dataset.bi = bi; e.dataset.r = 0; e.style.color = 'var(--muted)'; e.textContent = 'empty — drop words here'; para.append(e); }
+      b.rows.forEach((row, r) => { const line = document.createElement('div'); line.className = 'line'; line.dataset.bi = bi; line.dataset.r = r; row.forEach(p => line.append(pieceEl(p))); para.append(line); });
+      content.append(para);
+    } else if (b.type === 'table') {
+      const tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = 'Table'; bar.append(tag);
+      const ncols = Math.max(...b.rows.map(r => r.length));
+      bar.append(
+        tool('+ Row', 'Add a row', false, () => { snapshot(); b.rows.push(Array.from({ length: ncols }, () => ({ pieces: [] }))); commit(); }),
+        tool('+ Col', 'Add a column', false, () => { snapshot(); b.rows.forEach(r => r.push({ pieces: [] })); commit(); }),
+        tool('Lines', b.borders ? 'Hide borders' : 'Show borders', b.borders, () => { snapshot(); b.borders = !b.borders; commit(); }),
+        tool('Header', b.header_rows ? 'First row is a header' : 'Mark first row as header', !!b.header_rows, () => { snapshot(); b.header_rows = b.header_rows ? 0 : 1; commit(); }),
+        tool('▤ Text', 'Back to lines of text', false, () => { snapshot(); const rows = b.rows.map(r => r.flatMap(c => c.pieces)).filter(r => r.length); if (b.beside.length) rows.push(b.beside); tree.blocks[bi] = { type: 'paragraph', kind: 'paragraph', level: 0, marker: '', rows }; commit(); }));
+      const empty = b.rows.every(r => r.every(c => !c.pieces.length)) && !b.beside.length;
+      if (empty) bar.append(tool('✕', 'Remove empty table', false, () => { snapshot(); tree.blocks.splice(bi, 1); commit(); }));
+
+      const t = document.createElement('table'); t.className = 'grid' + (b.borders ? '' : ' noborders');
+      b.rows.forEach((row, r) => {
+        const tr = document.createElement('tr'); if (r < b.header_rows) tr.className = 'head';
+        for (let c = 0; c < ncols; c++) {
+          const cell = row[c] || (row[c] = { pieces: [] });
+          const td = document.createElement('td'); const ce = document.createElement('div');
+          ce.className = 'cell' + (cell.pieces.length ? '' : ' empty'); ce.dataset.bi = bi; ce.dataset.r = r; ce.dataset.c = c;
+          if (!cell.pieces.length) ce.textContent = '·'; else cell.pieces.forEach(p => ce.append(pieceEl(p)));
+          td.append(ce); tr.append(td);
+        }
+        const ctl = document.createElement('td'); ctl.className = 'colctl';
+        if (row.every(c => !c.pieces.length) && b.rows.length > 1) ctl.append(tool('✕', 'Remove empty row', false, () => { snapshot(); b.rows.splice(r, 1); commit(); }));
+        tr.append(ctl); t.append(tr);
+      });
+      const cr = document.createElement('tr');
+      for (let c = 0; c < ncols; c++) { const td = document.createElement('td'); td.className = 'colctl';
+        if (ncols > 1 && b.rows.every(r => !r[c].pieces.length)) td.append(tool('✕', 'Remove empty column', false, () => { snapshot(); b.rows.forEach(r => r.splice(c, 1)); commit(); }));
+        cr.append(td); }
+      cr.append(Object.assign(document.createElement('td'), { className: 'colctl' })); t.append(cr);
+      content.append(t);
+      if (b.beside.length) { const be = document.createElement('div'); be.className = 'beside line'; be.dataset.bi = bi; be.dataset.beside = 1; b.beside.forEach(p => be.append(pieceEl(p))); content.append(be); }
+    } else {
+      const tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = { divider: 'Rule', picture: 'Picture', boxgrid: 'Boxed' }[b.type]; bar.append(tag);
+      if (b.type !== 'boxgrid') bar.append(tool('✕', 'Remove', false, () => { snapshot(); tree.blocks.splice(bi, 1); commit(); }));
+      if (b.type === 'divider') { const d = document.createElement('div'); d.className = 'divider-line'; content.append(d); }
+      else if (b.type === 'picture' && b.png) { const im = document.createElement('img'); im.src = b.png; content.append(im); }
+      else content.append(b.label || b.type);
+    }
+    bar.append(tool('▲', 'Move up', false, move(-1)), tool('▼', 'Move down', false, move(1)));
+    card.append(bar, content);
+    return card;
+  }
+
+  function pieceEl(p) {
+    const el = document.createElement('span');
+    el.className = 'piece' + (selected.has(p.id) ? ' sel' : '') + (blank(p) ? ' blank' : '');
+    el.dataset.pid = p.id;
+    el.innerHTML = blank(p) ? '␣' : p.html;
+    el.title = p.text;
+    el.addEventListener('pointerdown', e => startDrag(e, { piece: p.id }));
+    el.addEventListener('dblclick', e => { e.preventDefault(); e.stopPropagation(); selected.clear(); document.querySelectorAll('.piece.sel').forEach(x => x.classList.remove('sel')); enterSplit(el, pieceById(p.id) || p); });
+    return el;
+  }
+
+  // ---- split --------------------------------------------------------------
+  function enterSplit(el, p) {
+    if (!p.words || !p.words.length) { toast('One word — nothing to cut'); return; }
+    el.classList.add('splitting'); el.innerHTML = '';
+    let last = 0;
+    p.words.forEach(off => { el.append(document.createTextNode(p.text.slice(last, off)));
+      const cut = document.createElement('span'); cut.className = 'cut'; cut.textContent = '│'; cut.title = 'Cut here';
+      cut.onpointerdown = e => e.stopPropagation(); cut.onclick = e => { e.stopPropagation(); doSplit(p, off); };
+      el.append(cut); last = off; });
+    el.append(document.createTextNode(p.text.slice(last)));
+    const esc = document.createElement('span'); esc.className = 'cut'; esc.textContent = ' ✕'; esc.title = 'Cancel';
+    esc.onpointerdown = e => e.stopPropagation(); esc.onclick = e => { e.stopPropagation(); render(); };
+    el.append(esc);
+  }
+  async function doSplit(p, off) {
+    setStatus('cutting…');
+    const res = await api('/api/split', { ...tree, piece: p.id, offset: off });
+    if (!res.ok) { fail(res); render(); return; }
+    const at = locate(p.id); at.list.splice(at.i, 1, ...res.pieces);
+    undo = []; $('#undo').disabled = true;
+    toast('Cut into two'); commit();
+  }
+
+  // ---- drag engine (whole block, or a piece) ------------------------------
+  let drag = null;
+  function startDrag(e, what) {
+    if (e.button !== 0) return;
+    // A grip may preventDefault (it needs no dblclick); a piece must NOT, or the
+    // browser withholds the dblclick that opens the cut view.
+    if (what.block != null) e.preventDefault();
+    drag = { ...what, x: e.clientX, y: e.clientY, moving: false, target: null, ids: null };
+  }
+  document.addEventListener('pointermove', e => {
+    if (!drag) return;
+    if (!drag.moving) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return;
+      drag.moving = true;
+      if (drag.block != null) {
+        ghost.className = 'block-ghost'; ghost.textContent = blockName(tree.blocks[drag.block]);
+        document.querySelectorAll('.block[data-bi="' + drag.block + '"]').forEach(x => x.classList.add('picked'));
+      } else {
+        drag.ids = selected.has(drag.piece) ? [...selected] : [drag.piece];
+        const p = pieceById(drag.piece); ghost.className = '';
+        ghost.textContent = drag.ids.length > 1 ? drag.ids.length + ' words' : (p ? p.text || '␣' : '');
+        drag.ids.forEach(id => document.querySelectorAll('.piece[data-pid="' + id + '"]').forEach(x => x.classList.add('dragging')));
+      }
+      ghost.style.display = 'block';
+    }
+    ghost.style.left = (e.clientX + 14) + 'px'; ghost.style.top = (e.clientY + 14) + 'px';
+    clearDrop(); drag.target = findTarget(e.clientX, e.clientY, drag.block != null); showDrop(drag.target);
+  });
+  document.addEventListener('pointerup', e => {
+    if (!drag) return; const d = drag; drag = null;
+    ghost.style.display = 'none'; clearDrop();
+    document.querySelectorAll('.dragging,.picked').forEach(x => x.classList.remove('dragging', 'picked'));
+    if (!d.moving) {
+      if (d.piece != null) { // click a word = select
+        if (e.shiftKey || e.metaKey) selected.has(d.piece) ? selected.delete(d.piece) : selected.add(d.piece);
+        else if (selected.size === 1 && selected.has(d.piece)) selected.clear();
+        else { selected.clear(); selected.add(d.piece); }
+        document.querySelectorAll('.piece').forEach(x => x.classList.toggle('sel', selected.has(+x.dataset.pid)));
+      }
+      return;
+    }
+    if (d.block != null) dropBlock(d.block, d.target);
+    else if (d.target && !d.ids.includes(d.target.pid)) dropPieces(d.ids, d.target);
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'z') { e.preventDefault(); doUndo(); }
+    if (e.key === 'Escape') { selected.clear(); render(); }
+  });
+
+  function blockName(b) {
+    if (b.type === 'paragraph') { const t = b.rows.flat().map(p => p.text).join(' ').trim(); return (t.slice(0, 34) || 'empty') + (t.length > 34 ? '…' : ''); }
+    return { table: 'table', divider: 'rule', picture: 'picture', boxgrid: 'boxed layout' }[b.type];
+  }
+  function findTarget(x, y, blockLevel) {
+    ghost.style.display = 'none'; const el = document.elementFromPoint(x, y); ghost.style.display = 'block';
+    if (!el) return null;
+    // block drags snap to slots (between cards) or into a cell
+    const slot = el.closest('.slot'); if (slot) return { kind: 'slot', index: +slot.dataset.slot, el: slot };
+    if (!blockLevel) {
+      const piece = el.closest('.piece'); if (piece && !piece.classList.contains('dragging')) { const r = piece.getBoundingClientRect(); return { kind: 'piece', pid: +piece.dataset.pid, after: x > r.left + r.width / 2, el: piece }; }
+    }
+    const cell = el.closest('.cell'); if (cell) return { kind: 'cell', bi: +cell.dataset.bi, r: +cell.dataset.r, c: +cell.dataset.c, el: cell };
+    const beside = el.closest('.beside'); if (beside) return { kind: 'beside', bi: +beside.dataset.bi, el: beside };
+    const line = el.closest('.line'); if (line && line.dataset.r != null) return { kind: 'line', bi: +line.dataset.bi, r: +line.dataset.r, el: line };
+    const card = el.closest('.block');
+    if (card) { const bi = +card.dataset.bi; const r = card.getBoundingClientRect();
+      if (blockLevel) return { kind: 'slot', index: y < r.top + r.height / 2 ? bi : bi + 1, el: card };
+      const b = tree.blocks[bi]; if (b && b.type === 'paragraph') return { kind: 'line', bi, r: Math.max(0, b.rows.length - 1), el: card }; }
+    return null;
+  }
+  function clearDrop() { document.querySelectorAll('.drop').forEach(x => x.classList.remove('drop')); }
+  function showDrop(t) { if (!t) return; if (t.kind === 'slot') t.el.classList.add('drop'); else if (t.el) (t.el.closest('.slot') || t.el).classList.add('drop'); }
+
+  function dropBlock(bi, t) {
+    if (!t) return;
+    if (t.kind === 'slot') { let to = t.index; snapshot(); const [b] = tree.blocks.splice(bi, 1); if (to > bi) to--; tree.blocks.splice(to, 0, b); commit(); return; }
+    // block dropped onto a cell/line = pour its words in
+    const b = tree.blocks[bi];
+    if (b.type !== 'paragraph') return;
+    const ids = b.rows.flat().map(p => p.id);
+    dropPieces(ids, t, true);
+  }
+  function dropPieces(ids, t, keepSnapshot) {
+    if (!t) return;
+    if (!keepSnapshot) snapshot(); else snapshot();
+    const anchor = t.kind === 'piece' ? t.pid : null;
+    const pieces = orderedIds(ids).map(detach).filter(Boolean);
+    if (!pieces.length) { undo.pop(); return; }
+    if (t.kind === 'piece') { const at = locate(anchor); if (!at) { undo.pop(); return; } at.list.splice(at.i + (t.after ? 1 : 0), 0, ...pieces); }
+    else if (t.kind === 'cell') tree.blocks[t.bi].rows[t.r][t.c].pieces.push(...pieces);
+    else if (t.kind === 'beside') tree.blocks[t.bi].beside.push(...pieces);
+    else if (t.kind === 'line') { const b = tree.blocks[t.bi]; if (!b.rows.length) b.rows.push([]); b.rows[Math.min(t.r, b.rows.length - 1)].push(...pieces); }
+    else if (t.kind === 'slot') tree.blocks.splice(t.index, 0, { type: 'paragraph', kind: 'paragraph', level: 0, marker: '', rows: [pieces] });
+    tidy(); selected.clear(); commit();
+  }
+
+  // ---- server -------------------------------------------------------------
+  function fail(res) { const msg = res.error || 'something went wrong'; setStatus('');
+    if (res._status === 409 && /newer copy/.test(msg)) banner(msg + ' — press Reset to load it.'); else banner(msg); }
+  function schedulePreview() { clearTimeout(previewTimer); previewTimer = setTimeout(refreshPreview, 220); }
+  async function refreshPreview() {
+    setStatus('rendering…');
+    const res = await api('/api/preview', tree);
+    if (res.error && !('html' in res)) { fail(res); return; }
+    banner(res.ok ? '' : 'This arrangement fails the safety check — Copy again would paste plain text. ' + (res.warnings.find(w => /integrity/.test(w)) || ''));
+    $('#preview').srcdoc = '<!doctype html><meta charset="utf-8"><style>body{margin:16px;font-family:Helvetica,Arial,sans-serif;font-size:11pt;color:#000}img{max-width:100%}table{border-collapse:collapse}</style>' + (res.html || '<pre style="white-space:pre-wrap">' + esc(res.text || '') + '</pre>');
+    const ul = $('#warnings'); ul.innerHTML = ''; (res.warnings || []).forEach(w => { const li = document.createElement('li'); li.textContent = w; ul.append(li); });
+    setStatus(res.ok ? 'ready' : 'check failed');
+  }
+  const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+  async function load(fresh) {
+    setStatus('loading…');
+    const res = await api('/api/capture' + (fresh ? '?original=1&' : ''));
+    if (!res.blocks) { banner(res.error || 'nothing has been copied yet — press ⌥⇧C on something first, then reload'); setStatus(''); return; }
+    tree = res; undo = []; selected.clear(); $('#undo').disabled = true;
+    $('#source').textContent = res.source + ' · ' + res.profile;
+    document.title = 'Fix this copy — ' + res.source; banner(''); commit();
+  }
+  function doUndo() { if (!undo.length) return; tree = JSON.parse(undo.pop()); $('#undo').disabled = !undo.length; selected.clear(); commit(); }
+  $('#undo').onclick = doUndo;
+  $('#reset').onclick = () => load(true);
+  $('#copy').onclick = async () => {
+    setStatus('copying…'); $('#copy').disabled = true;
+    const res = await api('/api/copy', tree); $('#copy').disabled = false;
+    if (res.error && !('rich' in res)) { fail(res); return; }
+    setStatus(res.ok ? 'copied' : 'copied as plain text');
+    toast(res.ok ? 'Copied — paste it now (⌘V)' : 'Copied as plain text only: the check failed');
+  };
+  document.addEventListener('click', e => { if (!e.target.closest('.slot')) document.querySelectorAll('.slot .menu.show').forEach(m => m.classList.remove('show')); });
+  load();
+})();
+</script>

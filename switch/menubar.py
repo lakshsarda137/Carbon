@@ -249,6 +249,13 @@ class SwitchStatusTarget(NSObject):
             NSURL.URLWithString_(ACCESSIBILITY_PANE)
         )
 
+    def fixCopy_(self, sender):
+        # The last capture as blocks in the browser, rearranged by hand and
+        # copied again (`switch/editor.py`).
+        url = getattr(getattr(self.ui.daemon, "editor", None), "url", None)
+        if url:
+            NSWorkspace.sharedWorkspace().openURL_(NSURL.URLWithString_(url))
+
     def restart_(self, sender):
         bundle = bundle_path()
         if bundle is not None:
@@ -343,6 +350,9 @@ class StatusUI:
         menu.addItem_(NSMenuItem.separatorItem())
         for line in last_capture_lines(self.daemon.last):
             self._label(menu, line)
+        editor = getattr(self.daemon, "editor", None)
+        if editor is not None and editor.url and editor.session is not None:
+            self._action(menu, "Fix Last Copy…", "fixCopy:")
 
         menu.addItem_(NSMenuItem.separatorItem())
         for line in permission_lines(blocked, granted, can_restart):

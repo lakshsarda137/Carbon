@@ -31,6 +31,7 @@ from . import clipboard
 from . import menubar
 from .capture import capture
 from .config import SETTINGS
+from .editor import EditorServer, EditSession
 from .history import Entry, History
 from .history_observer import observe_capture
 from .menu import MenuBar
@@ -243,6 +244,12 @@ class Daemon:
         self.state = menubar.BLOCKED if blocked else menubar.READY
         self.last: menubar.Last | None = None
         self._flash_until = 0.0
+        # Work that must run on the main thread, queued from anywhere: the
+        # editor's "copy again" writes the pasteboard through here.
+        self.jobs: queue.Queue = queue.Queue()
+        # The "fix it" page: the last capture's structure, rearranged in a
+        # browser and copied again. Loopback only, token in the URL.
+        self.editor = EditorServer(self._publish_edited, log)
 
     # -- worker ------------------------------------------------------------
 
@@ -277,13 +284,65 @@ class Daemon:
                 report(self.log, result)
                 self.note(result, cap)
                 self.menu.refresh()
+                self.offer_edit(result, cap, source)
             except Exception as exc:
                 self.log(f"  ! publish failed: {exc!r}")
                 self.last = menubar.Last(
                     at=time.strftime("%H:%M:%S"), outcome="failed"
                 )
                 self.state = menubar.DEGRADED
+        while True:
+            try:
+                job = self.jobs.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                job()
+            except Exception as exc:
+                self.log(f"  ! editor job failed: {exc!r}")
         self.refresh()
+
+    def offer_edit(self, result: Result, cap, source: str) -> None:
+        """Hand the capture's structure to the fix-it page (replacing the last)."""
+        if not result.blocks or not result.rendered.html:
+            return
+        self.editor.offer(
+            EditSession(
+                blocks=result.blocks,
+                captured_runs=result.captured_runs,
+                shading=result.shading,
+                profile=result.profile,
+                source=source,
+                plain_text=getattr(cap, "text", "") or result.rendered.text,
+                warnings=list(result.warnings),
+            )
+        )
+
+    def _publish_edited(self, rendered, label: str) -> None:
+        """Called on a server thread; the pasteboard is written on the main one."""
+        done = threading.Event()
+        failure: list[BaseException] = []
+
+        def job() -> None:
+            try:
+                rtf = clipboard.rtf_from_html(rendered.rtf_html or rendered.html) if rendered.html else None
+                clipboard.write(rendered.html, rendered.text, rtf, rendered.docs)
+                if self.history is not None:
+                    self.history.add(
+                        Entry(html=rendered.html, text=rendered.text, rtf=rtf, docs=rendered.docs, source=label)
+                    )
+                self.menu.refresh()
+                chime("Tink" if rendered.html else "Pop")
+            except BaseException as exc:  # reported to the page, not swallowed
+                failure.append(exc)
+            finally:
+                done.set()
+
+        self.jobs.put(job)
+        if not done.wait(5.0):
+            raise RuntimeError("the pasteboard did not answer in time")
+        if failure:
+            raise failure[0]
 
     def note(self, result: Result, cap) -> None:
         """Reduce the capture to the handful of numbers the menu shows."""
@@ -431,6 +490,10 @@ class Daemon:
             self.menu.install()
         except Exception as exc:
             self.log(f"  ! no menu bar item: {exc!r}")
+        try:
+            self.editor.start()
+        except Exception as exc:
+            self.log(f"  ! the fix-it page could not be served: {exc!r}")
 
         if self.menu_bar:
             try:
@@ -451,6 +514,8 @@ class Daemon:
                 f"history {self.history.limit or 'off'})"
             )
         self.log(f"log: {self.log.path}")
+        if self.editor.url:
+            self.log(f"fix a copy: {self.editor.url}  (also in the menu bar)")
 
         # Ctrl-C from a terminal. The event loop below is Objective-C and blocks
         # Python, so the interpreter only notices a signal when it next runs any

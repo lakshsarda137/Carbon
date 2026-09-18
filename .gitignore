@@ -24,3 +24,17 @@ __pycache__/
 *.pyo
 .pytest_cache/
 .DS_Store
+
+# The distributable disk image: 30MB of build output, rebuilt from source.
+*.dmg
+
+# A real invoice carrying a name, home address and email. The case that reads
+# it skips when it is absent, like every other personal document.
+tests/fixtures/broken_map_invoice.pdf
+
+# Real file names of personal test documents (see LOCAL_NAMES in
+# tests/regression.py).
+tests/local_documents.json
+
+# Working notes for an AI assistant; they describe the author, not the code.
+CLAUDE.md

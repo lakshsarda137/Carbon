@@ -14,6 +14,7 @@ Exits non-zero if any check fails.
 from __future__ import annotations
 
 import glob
+import json
 import random
 import re
 import sys
@@ -34,6 +35,10 @@ from switch.model import (  # noqa: E402
 from switch.pipeline import process  # noqa: E402
 
 DOWNLOADS = Path.home() / "Downloads"
+# Documents whose file names carry personal details are named in a local file
+# that is never committed; the defaults are what anyone else would call them.
+_LOCAL = Path(__file__).with_name("local_documents.json")
+LOCAL_NAMES = json.loads(_LOCAL.read_text()) if _LOCAL.exists() else {}
 COVER = DOWNLOADS / "Cover Letter Guidelines.pdf"
 BANK = DOWNLOADS / "AU Bank Statement Dec24.pdf"
 CIRCULAR = DOWNLOADS / "ANNUAL FUNCTION CIRCULAR (6-12) 09.10.23 (1).pdf"
@@ -246,7 +251,7 @@ def newest_resume(*needles: str) -> Path | None:
     it names it and takes the newest revision that still has it.
     """
     resumes = sorted(
-        glob.glob(str(DOWNLOADS / "Resume*.pdf")),
+        glob.glob(str(DOWNLOADS / LOCAL_NAMES.get("resume_glob", "*Resume*.pdf"))),
         key=lambda p: Path(p).stat().st_mtime,
         reverse=True,
     )
@@ -1643,6 +1648,9 @@ def case_measured_typography():
         return [("arrival card present", False)]
     r = process(capture_page(ARRIVAL_CARD, 1))
     html, text = r.rendered.html, r.rendered.text
+    # The card's answers are the traveller's own details, so they are named in
+    # the local file, never here.
+    card = LOCAL_NAMES.get("arrival_card", {})
     # Either side: the space above a table is carried by the paragraph before
     # it, because a container's own margin does not survive the paste.
     gaps = [float(g) for g in re.findall(r"margin-(?:top|bottom):([\d.]+)pt", html)]
@@ -1668,12 +1676,12 @@ def case_measured_typography():
          not re.search(r"<(?:table|ul|ol)[^>]*margin-(?:top|bottom):[\d.]+pt", html)),
         # Emphasis is relative: Medium against Regular is this page's bold.
         ("a value set in the heavier face of its own family is bold",
-         bold_body("JANE HARPER") and bold_body("COUNTRY, STATE, CITY")),
+         bold_body(card.get("name", "?")) and bold_body(card.get("place", "?"))),
         ("its label, set in the family's text weight, is not",
          not bold_body("Full Name (In Passport)")),
         ("nothing is invented: the card is not a table", r.tables == 0),
-        ("every field still arrives", "JANE@EXAMPLE.COM" in text
-         and "THE EXAMPLE HOTEL" in text),
+        ("every field still arrives", card.get("email", "?") in text
+         and card.get("hotel", "?") in text),
         ("the capture stays fast", r.elapsed < 1.0),
     ]
 
@@ -2907,7 +2915,7 @@ def case_docs_profile():
     from switch.model import fold
 
     cases = Path(__file__).resolve().parent.parent / "test_cases"
-    resume = cases / "resume.pdf"
+    resume = cases / LOCAL_NAMES.get("resume_case", "resume.pdf")
     grade = cases / "Grade - 12 - 1st Semester Syllabus - 2024-25.pdf"
     iltm = cases / "ILTM Asia Pacific 2026 VIP MEDIA PROGRAMME Final  (1).pdf"
     if not (resume.exists() and grade.exists() and iltm.exists()):
@@ -3136,7 +3144,7 @@ def case_faces_and_scripts():
 
     cases = Path(__file__).resolve().parent.parent / "test_cases"
     syllabus = cases / "STAT 310 Syllabus Spring 2026.pdf"
-    i20 = cases / "i20.pdf"
+    i20 = cases / LOCAL_NAMES.get("i20_case", "i20.pdf")
     if not (syllabus.exists() and i20.exists()):
         return [("test_cases present", True)]
     checks = [
@@ -3507,6 +3515,194 @@ def case_drawn_cards():
         ("the Docs form is offered", bool(r.rendered.docs)),
     ]
 
+def case_fix_it_editor():
+    """The fix-it page: blocks out to the browser as a tree, an edited tree
+    back, the same checks as a capture, then the pasteboard.
+
+    Asserted as the user would see it: an untouched tree renders byte for byte
+    what the capture did (both routes); joining the invoice's two header lines,
+    turning them into a table, cutting the merged amounts piece and dragging the
+    values into a new row yields one more table whose cells hold those values,
+    still passing the content check; a tree that drops, repeats or invents a
+    piece is refused; and the server refuses a request without its token.
+    """
+    import json
+    import urllib.request
+
+    from switch import editor
+
+    pdf = Path(__file__).resolve().parent.parent / "test_cases" / "JBL Speaker.pdf"
+    if not pdf.exists():
+        return [("test_cases present", True)]
+
+    checks = []
+    sessions = {}
+    for profile in ("document", "docs"):
+        cap = capture_page(pdf, 0)
+        r = process(cap, profile=profile)
+        sess = editor.EditSession(
+            blocks=r.blocks, captured_runs=r.captured_runs, shading=r.shading,
+            profile=r.profile, source=pdf.name, plain_text=cap.text, warnings=r.warnings,
+        )
+        sessions[profile] = (sess, r)
+        tree = editor.to_tree(sess)
+        again = editor.finish(sess, editor.from_tree(sess, tree))
+        checks.append((f"{profile}: an untouched tree renders the capture's HTML", again.html == r.rendered.html))
+        checks.append((f"{profile}: ...and the same Docs form", again.docs == r.rendered.docs))
+        checks.append((f"{profile}: every piece has an id and a split map", all(
+            "id" in p and "words" in p for b in tree["blocks"] if b["type"] == "paragraph" for row in b["rows"] for p in row
+        )))
+
+    sess, r = sessions["document"]
+    tree = editor.to_tree(sess)
+    tables_before = r.rendered.html.count("<table")
+
+    # The user's edit. Header lines: "Sl. Unit Qty Net ..." and "No Description Price ...".
+    def para_with(text):
+        for i, b in enumerate(tree["blocks"]):
+            if b["type"] == "paragraph" and any(p["text"].strip() == text for row in b["rows"] for p in row):
+                return i
+        return None
+
+    a, b = para_with("Sl."), para_with("No Description")
+    checks.append(("the two header lines are separate paragraphs", a is not None and b == a + 1))
+    if a is None or b != a + 1:
+        return checks
+    rows = tree["blocks"][a]["rows"] + tree["blocks"][b]["rows"]
+    n = max(len(rw) for rw in rows)
+    table = {"type": "table", "borders": True, "header_rows": 1, "method": "edited", "beside": [],
+             "rows": [[{"pieces": [rw[c]] if c < len(rw) else []} for c in range(n)] for rw in rows]}
+    table["rows"].append([{"pieces": []} for _ in range(n)])
+    tree["blocks"][a:b + 1] = [table]
+
+    # Cut the merged amounts piece where the words break, all the way through.
+    merged = next(p for blk in tree["blocks"] if blk["type"] == "paragraph" for row in blk["rows"] for p in row if "CGST" in p["text"])
+    sess.blocks = editor.from_tree(sess, tree)
+    pid = merged["id"]
+    values = []
+    while True:
+        line = sess.lines[pid]
+        offs = editor._word_offsets(line.text)
+        if not offs:
+            values.append(pid)
+            break
+        left, right = editor.split_in_session(sess, pid, offs[0])
+        values.append(left)
+        pid = right
+    texts = [sess.lines[v].text for v in values]
+    checks.append(("the merged piece cuts into its seven values",
+                   texts == ["₹2,372.04", "1", "₹2,372.04", "9%", "CGST", "₹213.48", "₹2,799.00"]))
+    tree = editor.to_tree(sess)
+    tbl = next(blk for blk in tree["blocks"] if blk["type"] == "table" and blk.get("method") == "edited")
+    # Drag them into the empty row, one per column (two in "Qty Net").
+    columns = [1, 2, 2, 3, 4, 5, 6]
+    for v, col in zip(values, columns):
+        for blk in tree["blocks"]:
+            if blk["type"] == "paragraph":
+                for row in blk["rows"]:
+                    row[:] = [p for p in row if p["id"] != v]
+        tbl["rows"][-1][col]["pieces"].append({"id": v})
+    tree["blocks"] = [blk for blk in tree["blocks"] if blk["type"] != "paragraph" or any(blk["rows"])]
+    edited = editor.from_tree(sess, tree)
+    out = editor.finish(sess, edited)
+    html = out.html
+    checks += [
+        ("the edit passes the content check", out.integrity_ok and bool(html)),
+        ("one more table than the capture had", html.count("<table") == tables_before + 1),
+        ("CGST sits in a cell of its own", any("CGST" in c and "₹" not in c for c in html.split("<td")[1:])),
+        ("the header row is a header", "<th" in html or "font-weight:bold" in html or "<b>" in html),
+        ("plain text still carries every value", all(t in out.text for t in texts)),
+    ]
+    # And with Docs' own form beside it, on the docs profile.
+    # (On ⌥⇧D the header lines already arrive as a rows table, so the edit
+    # there is the "Sold By : / Billing Address :" line becoming a table.)
+    dsess, _ = sessions["docs"]
+    dtree = editor.to_tree(dsess)
+    di = next((i for i, blk in enumerate(dtree["blocks"])
+               if blk["type"] == "paragraph" and any(len(row) >= 2 for row in blk["rows"])), None)
+    checks.append(("docs: a line with two pieces exists to edit", di is not None))
+    if di is not None:
+        rows = dtree["blocks"][di]["rows"]
+        n = max(len(rw) for rw in rows)
+        dtree["blocks"][di] = {"type": "table", "borders": True, "header_rows": 0, "method": "edited", "beside": [],
+                               "rows": [[{"pieces": [rw[c]] if c < len(rw) else []} for c in range(n)] for rw in rows]}
+        dout = editor.finish(dsess, editor.from_tree(dsess, dtree))
+        checks.append(("docs: the edited copy still carries Docs' own form", bool(dout.docs) and dout.integrity_ok))
+        checks.append(("docs: ...with one more table", dout.html.count("<table") == sessions["docs"][1].rendered.html.count("<table") + 1))
+
+    # Refusals.
+    def refused(mutate):
+        t = editor.to_tree(sess)
+        mutate(t)
+        try:
+            editor.from_tree(sess, t)
+        except editor.EditError:
+            return True
+        return False
+
+    def drop_one(t):
+        for blk in t["blocks"]:
+            if blk["type"] == "paragraph" and blk["rows"] and blk["rows"][0]:
+                blk["rows"][0].pop()
+                return
+
+    def repeat_one(t):
+        for blk in t["blocks"]:
+            if blk["type"] == "paragraph" and blk["rows"] and blk["rows"][0]:
+                blk["rows"][0].append(dict(blk["rows"][0][0]))
+                return
+
+    def invent_one(t):
+        for blk in t["blocks"]:
+            if blk["type"] == "paragraph" and blk["rows"]:
+                blk["rows"][0].append({"id": 999999})
+                return
+
+    checks += [
+        ("a tree that drops a piece is refused", refused(drop_one)),
+        ("a tree that repeats a piece is refused", refused(repeat_one)),
+        ("a tree that invents a piece is refused", refused(invent_one)),
+    ]
+
+    # The server: token, capture, preview, copy.
+    published = []
+    server = editor.EditorServer(lambda rendered, label: published.append((rendered, label)), lambda m: None)
+    server.start()
+    server.offer(sess)
+    base = server.url.split("?")[0]
+    token = server.url.split("t=")[1]
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(base.rstrip("/") + path, timeout=5) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, b""
+
+    def post(path, body):
+        req = urllib.request.Request(base.rstrip("/") + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+
+    checks.append(("no token, no page", get("/")[0] == 403 and get("/api/capture")[0] == 403))
+    status, page = get(f"/?t={token}")
+    checks.append(("the page is served with the token", status == 200 and b"Copy again" in page))
+    status, body = get(f"/api/capture?t={token}")
+    served = json.loads(body)
+    checks.append(("the capture arrives as a tree", status == 200 and served["blocks"] and served["session"] == sess.session_id))
+    status, prev = post(f"/api/preview?t={token}", served)
+    checks.append(("preview renders the tree", status == 200 and prev["ok"] and "<table" in prev["html"]))
+    stale = dict(served, session="not-this-one")
+    checks.append(("a stale session is refused", post(f"/api/copy?t={token}", stale)[0] == 409))
+    status, res = post(f"/api/copy?t={token}", served)
+    checks.append(("copy again reaches the pasteboard hand-off", status == 200 and res["ok"] and len(published) == 1 and published[0][0].html))
+    server.httpd.shutdown()
+    return checks
+
+
 CASES = [
     ("cell typography", case_cell_typography),
     ("block wide column", case_block_wide_column),
@@ -3554,6 +3750,7 @@ CASES = [
     ("drawn cards", case_drawn_cards),
     ("table beside text", case_table_beside_text),
     ("level rows", case_level_rows),
+    ("fix-it editor", case_fix_it_editor),
     ("corpus invariant", case_corpus),
 ]
 
