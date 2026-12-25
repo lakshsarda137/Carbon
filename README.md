@@ -1,4 +1,4 @@
-# Switch
+# Carbon
 
 Copy from a PDF on a Mac and paste into Google Docs, Word, a spreadsheet or
 WhatsApp, and get back what you saw: the same headings, lists, tables, bold
@@ -40,10 +40,10 @@ thrown away. The destination has nothing to rebuild from.
 
 ## The solution
 
-Switch does what a person does when they look at the page: it reads the
+Carbon does what a person does when they look at the page: it reads the
 arrangement and works out what it means.
 
-When you press Switch's shortcut instead of the normal copy, it:
+When you press Carbon's shortcut instead of the normal copy, it:
 
 1. **Finds exactly what you dragged across.** It uses where your mouse went down
    and came up on the page, rather than trusting the viewer's version of the
@@ -59,7 +59,7 @@ When you press Switch's shortcut instead of the normal copy, it:
    - a small dot or dash standing alone to the left of text is a bullet;
    - text is "bold" when it is heavier than the rest of that page, since some
      documents use a medium weight for body text.
-4. **Checks its own work.** Before anything reaches the clipboard, Switch
+4. **Checks its own work.** Before anything reaches the clipboard, Carbon
    confirms that every character it read is present in what it is about to
    paste, with nothing added and nothing lost. If that check fails it falls
    back to plain text and says so. A plain paste is an inconvenience; a paste
@@ -75,7 +75,7 @@ When you press Switch's shortcut instead of the normal copy, it:
 - **Never invent content.** Structure can be lost at the edge of a selection
   (half a table may come through as plain rows), but characters are never
   added, removed or changed.
-- **Editable over pretty.** The output is always real, editable text. Switch
+- **Editable over pretty.** The output is always real, editable text. Carbon
   will not paste a picture of the page to make it look right.
 - **AI is optional and kept at arm's length.** With `--allow-inference`, a
   model can be asked about a region the rules cannot settle (for example, "is
@@ -87,7 +87,7 @@ When you press Switch's shortcut instead of the normal copy, it:
 
 ## Using it
 
-Switch runs on macOS and works with PDFs open in Preview.
+Carbon runs on macOS and works with PDFs open in Preview.
 
 ```bash
 pip3 install -r requirements.txt
@@ -95,7 +95,7 @@ pip3 install -r requirements.txt
 ```
 
 The first time, macOS will ask you to allow Accessibility access for the
-terminal you launched it from. Switch needs this to see where you dragged.
+terminal you launched it from. Carbon needs this to see where you dragged.
 
 Then select something in a PDF and press one of these instead of ⌘C:
 
@@ -113,10 +113,10 @@ worked, a *Pop* means plain text only, a *Basso* means nothing was copied.
 
 Two extras live in the menu bar icon:
 
-- **Recent copies.** macOS remembers only the last thing you copied. Switch keeps
+- **Recent copies.** macOS remembers only the last thing you copied. Carbon keeps
   the last 15 so you can put an earlier one back.
 - **Fix Last Copy.** Opens a page in your browser showing what will be pasted,
-  laid out as cards. If Switch grouped something wrongly, you can drag words
+  laid out as cards. If Carbon grouped something wrongly, you can drag words
   between paragraphs and table cells, then copy again. The same content check
   runs on the edited version.
 
@@ -197,7 +197,7 @@ that build their own PDF (such as `case_divider_through_a_space`) always run.
   document may not fit, because the columns shrink but the text does not.
 - **Google Docs cannot receive pictures** through its own format, so ⌥⇧D falls
   back to the normal copy when a selection is mostly images.
-- **Other PDF viewers.** Switch is built and tested against Preview.
+- **Other PDF viewers.** Carbon is built and tested against Preview.
 
 ---
 
